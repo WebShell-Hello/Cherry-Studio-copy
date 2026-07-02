@@ -354,6 +354,7 @@
         "run_task_live_other": "{{count}} 个进行中",
         "run_tasks": "子任务",
         "selected_tool": "选中工具",
+        "session_info": "会话",
         "stop_run_task": "停止任务",
         "stop_run_task_failed": "停止任务失败",
         "task_count": "{{completed}} / {{total}} 已完成",
@@ -364,6 +365,7 @@
         "tools_done": "完成",
         "tools_failed": "失败",
         "tools_total": "总数",
+        "turn_count": "{{count}} 轮",
         "workspace": "工作区"
       },
       "tabs": {

@@ -137,6 +137,8 @@ interface AgentChatLayoutProps {
   sidePanel?: ReactNode
   topBar?: ReactNode
   topRightTool?: ReactNode
+  hasOlder?: boolean
+  loadOlder?: () => void
 }
 
 const AgentChat = ({
@@ -476,7 +478,9 @@ const AgentChat = ({
     sessionSnapshot,
     sidePanel,
     topBar,
-    topRightTool: rightPaneTools
+    topRightTool: rightPaneTools,
+    hasOlder: runtime.hasOlder,
+    loadOlder: runtime.loadOlder
   }
 
   return (
@@ -636,7 +640,9 @@ function AgentChatLayout({
   sessionSnapshot,
   sidePanel,
   topBar,
-  topRightTool
+  topRightTool,
+  hasOlder,
+  loadOlder
 }: AgentChatLayoutProps) {
   return (
     <AgentRightPane.Scope
@@ -659,6 +665,8 @@ function AgentChatLayout({
       agentName={activeAgent?.name}
       agentAvatar={activeAgent ? getAgentAvatarFromConfiguration(activeAgent.configuration) : undefined}
       present={!centerSurface}
+      hasOlder={hasOlder}
+      loadOlder={loadOlder}
       revealRequest={resourcePaneRevealRequest}>
       <ConversationShell
         className={className}

@@ -354,6 +354,7 @@
         "run_task_live_other": "{{count}} live",
         "run_tasks": "Subtasks",
         "selected_tool": "Selected tool",
+        "session_info": "Session",
         "stop_run_task": "Stop task",
         "stop_run_task_failed": "Failed to stop task",
         "task_count": "{{completed}} / {{total}} complete",
@@ -364,6 +365,7 @@
         "tools_done": "Done",
         "tools_failed": "Failed",
         "tools_total": "Total",
+        "turn_count": "{{count}} turns",
         "workspace": "Workspace"
       },
       "tabs": {
