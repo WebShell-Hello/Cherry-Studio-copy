@@ -3860,10 +3860,17 @@
     "skill_marketplace": {
       "empty_description": "Поищите в онлайн-реестрах навыки, которые можно установить.",
       "empty_title": "Поиск навыков",
+      "github_empty_description": "[to be translated]:Paste a link to a skill's SKILL.md file, for example github.com/owner/repo/blob/main/skills/my-skill/SKILL.md",
+      "github_empty_title": "[to be translated]:Install from GitHub",
+      "github_url_invalid": "[to be translated]:Paste a GitHub link that ends with SKILL.md",
+      "github_url_label": "[to be translated]:GitHub SKILL.md URL",
+      "github_url_placeholder": "[to be translated]:GitHub link ending in /SKILL.md",
       "no_results_description": "Попробуйте другое ключевое слово или импортируйте локальный ZIP-архив или папку.",
       "no_results_title": "Навыки не найдены",
       "search_failed_description": "Поиск не удался. Пожалуйста, попробуйте позже.",
+      "search_label": "[to be translated]:Search skills",
       "search_placeholder": "Навыки поиска...",
+      "source_label": "[to be translated]:Skill source",
       "title": "Поиск навыков онлайн"
     },
     "sort": {
@@ -3890,13 +3897,6 @@
       "placeholder": "Новое имя тега..."
     },
     "tag_sync_failed": "Не удалось синхронизировать теги",
-    "time_ago": {
-      "days": "{{count}} день(дня/дней) назад",
-      "hours": "{{count}} час(а/ов) назад",
-      "just_now": "Только что",
-      "minutes": "{{count}} минут(у/ы) назад",
-      "months": "{{count}} месяц(ев) назад"
-    },
     "title": "Библиотека",
     "toolbar": {
       "add_group_placeholder": "Название группы...",
@@ -7414,6 +7414,9 @@
         "model_type": {
           "label": "Тип модели"
         },
+        "preferred_endpoint": {
+          "label": "[to be translated]:Preferred Endpoint"
+        },
         "purpose": {
           "chat": {
             "description": "Используйте текстовый API провайдера",
@@ -7653,7 +7656,8 @@
       "assistant": "Сообщение ассистента",
       "backup": "Резервное сообщение",
       "knowledge_embed": "Сообщение базы знаний",
-      "title": "Уведомления"
+      "title": "Уведомления",
+      "update": "[to be translated]:App Update"
     },
     "openai": {
       "service_tier": {

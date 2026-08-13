@@ -3860,10 +3860,17 @@
     "skill_marketplace": {
       "empty_description": "Caută în registrele online abilități care pot fi instalate.",
       "empty_title": "Caută abilități",
+      "github_empty_description": "[to be translated]:Paste a link to a skill's SKILL.md file, for example github.com/owner/repo/blob/main/skills/my-skill/SKILL.md",
+      "github_empty_title": "[to be translated]:Install from GitHub",
+      "github_url_invalid": "[to be translated]:Paste a GitHub link that ends with SKILL.md",
+      "github_url_label": "[to be translated]:GitHub SKILL.md URL",
+      "github_url_placeholder": "[to be translated]:GitHub link ending in /SKILL.md",
       "no_results_description": "Încearcă un alt cuvânt cheie sau importă un fișier ZIP sau director local.",
       "no_results_title": "Nu au fost găsite abilități",
       "search_failed_description": "Căutarea a eșuat. Încearcă din nou mai târziu.",
+      "search_label": "[to be translated]:Search skills",
       "search_placeholder": "Căutare abilități...",
+      "source_label": "[to be translated]:Skill source",
       "title": "Căutare abilități online"
     },
     "sort": {
@@ -3890,13 +3897,6 @@
       "placeholder": "Nume nou pentru etichetă..."
     },
     "tag_sync_failed": "Nu s-au putut sincroniza etichetele",
-    "time_ago": {
-      "days": "acum {{count}} zi(zile)",
-      "hours": "{{count}} oră/oră în urmă",
-      "just_now": "Chiar acum",
-      "minutes": "acum {{count}} minut(e",
-      "months": "acum {{count}} lună/luni"
-    },
     "title": "Bibliotecă",
     "toolbar": {
       "add_group_placeholder": "Numele grupului...",
@@ -7414,6 +7414,9 @@
         "model_type": {
           "label": "Tip model"
         },
+        "preferred_endpoint": {
+          "label": "[to be translated]:Preferred Endpoint"
+        },
         "purpose": {
           "chat": {
             "description": "Folosește API-ul de text al furnizorului",
@@ -7653,7 +7656,8 @@
       "assistant": "Mesaj asistent",
       "backup": "Mesaj backup",
       "knowledge_embed": "Mesaj bază de cunoștințe",
-      "title": "Notificări"
+      "title": "Notificări",
+      "update": "[to be translated]:App Update"
     },
     "openai": {
       "service_tier": {

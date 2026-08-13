@@ -3860,10 +3860,17 @@
     "skill_marketplace": {
       "empty_description": "オンラインのレジストリを検索して、インストール可能なスキルを見つけてください。",
       "empty_title": "スキルを検索",
+      "github_empty_description": "[to be translated]:Paste a link to a skill's SKILL.md file, for example github.com/owner/repo/blob/main/skills/my-skill/SKILL.md",
+      "github_empty_title": "[to be translated]:Install from GitHub",
+      "github_url_invalid": "[to be translated]:Paste a GitHub link that ends with SKILL.md",
+      "github_url_label": "[to be translated]:GitHub SKILL.md URL",
+      "github_url_placeholder": "[to be translated]:GitHub link ending in /SKILL.md",
       "no_results_description": "別のキーワードを試すか、ローカルのZIPファイルまたはフォルダーをインポートしてください。",
       "no_results_title": "スキルが見つかりません",
       "search_failed_description": "検索に失敗しました。後でもう一度お試しください。",
+      "search_label": "[to be translated]:Search skills",
       "search_placeholder": "検索スキル...",
+      "source_label": "[to be translated]:Skill source",
       "title": "オンラインスキル検索"
     },
     "sort": {
@@ -3890,13 +3897,6 @@
       "placeholder": "新しいタグ名..."
     },
     "tag_sync_failed": "タグの同期に失敗しました",
-    "time_ago": {
-      "days": "{{count}}日前",
-      "hours": "{{count}}時間前",
-      "just_now": "たった今",
-      "minutes": "{{count}}分前",
-      "months": "{{count}} か月前"
-    },
     "title": "図書館",
     "toolbar": {
       "add_group_placeholder": "グループ名...",
@@ -7414,6 +7414,9 @@
         "model_type": {
           "label": "モデルタイプ"
         },
+        "preferred_endpoint": {
+          "label": "[to be translated]:Preferred Endpoint"
+        },
         "purpose": {
           "chat": {
             "description": "プロバイダーのテキストAPIを使用する",
@@ -7653,7 +7656,8 @@
       "assistant": "アシスタントメッセージ",
       "backup": "バックアップメッセージ",
       "knowledge_embed": "ナレッジベースメッセージ",
-      "title": "通知"
+      "title": "通知",
+      "update": "[to be translated]:App Update"
     },
     "openai": {
       "service_tier": {
