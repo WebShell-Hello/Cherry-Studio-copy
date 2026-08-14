@@ -8233,6 +8233,8 @@
       "click_tray_to_show": "Nhấp vào biểu tượng khay để bắt đầu",
       "enable_quick_assistant": "Bật Trợ lý Nhanh",
       "read_clipboard_at_startup": "Đọc clipboard khi khởi động",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Trợ lý Nhanh",
       "use_shortcut_to_show": "Nhấp chuột phải vào biểu tượng khay hoặc sử dụng phím tắt để bắt đầu"
     },

@@ -1,11 +1,14 @@
 import '@testing-library/jest-dom/vitest'
 
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type React from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
   quickAssistantId: '',
+  saveConversations: false,
+  streamStatus: undefined as 'done' | 'error' | 'streaming' | undefined,
   defaultModel: {
     id: 'cherryai::qwen',
     modelId: 'qwen',
@@ -21,7 +24,8 @@ const state = vi.hoisted(() => ({
   setMessages: vi.fn(),
   resetExecutionMessages: vi.fn(),
   clearExecutionMessages: vi.fn(),
-  resetTemporaryTopic: vi.fn()
+  resetTemporaryTopic: vi.fn(),
+  persistTemporaryTopic: vi.fn()
 }))
 
 import HomeWindow from '../HomeWindow'
@@ -45,6 +49,7 @@ vi.mock('@data/hooks/usePreference', () => ({
     const values: Record<string, unknown> = {
       'feature.quick_assistant.read_clipboard_at_startup': false,
       'feature.quick_assistant.assistant_id': state.quickAssistantId,
+      'feature.quick_assistant.save_conversations': state.saveConversations,
       'app.language': 'en-US',
       'ui.window_style': 'default'
     }
@@ -57,7 +62,10 @@ vi.mock('@renderer/hooks/useTheme', () => ({
 }))
 
 vi.mock('@renderer/hooks/useAssistant', () => ({
-  useAssistant: () => ({ assistant: undefined, model: undefined })
+  useAssistant: () => ({
+    assistant: state.quickAssistantId ? { id: state.quickAssistantId, name: 'Assistant' } : undefined,
+    model: undefined
+  })
 }))
 
 vi.mock('@renderer/hooks/useModel', () => ({
@@ -68,12 +76,17 @@ vi.mock('@renderer/hooks/useTemporaryTopic', () => ({
   useTemporaryTopic: () => ({
     topicId: 'temp-topic',
     ready: true,
-    reset: state.resetTemporaryTopic
+    reset: state.resetTemporaryTopic,
+    persist: state.persistTemporaryTopic
   })
 }))
 
 vi.mock('@renderer/hooks/useTopicStreamStatus', () => ({
-  useTopicStreamStatus: () => ({ activeExecutions: state.activeExecutions, isPending: false })
+  useTopicStreamStatus: () => ({
+    status: state.streamStatus,
+    activeExecutions: state.activeExecutions,
+    isPending: state.streamStatus === 'streaming'
+  })
 }))
 
 vi.mock('@renderer/hooks/useExecutionOverlay', () => ({
@@ -115,11 +128,21 @@ vi.mock('../components/InputBar', () => ({
 
 vi.mock('../components/FeatureMenus', () => ({
   default: vi.fn(
-    ({ ref }: { ref?: React.RefObject<{ useFeature: () => void; resetSelectedIndex: () => void } | null> }) => {
+    ({
+      onSendMessage,
+      ref
+    }: {
+      onSendMessage: () => void
+      ref?: React.RefObject<{ useFeature: () => void; resetSelectedIndex: () => void } | null>
+    }) => {
       if (ref) {
         ref.current = { useFeature: vi.fn(), resetSelectedIndex: vi.fn() }
       }
-      return <div data-testid="feature-menus" />
+      return (
+        <button type="button" onClick={onSendMessage}>
+          Ask
+        </button>
+      )
     }
   )
 }))
@@ -144,12 +167,15 @@ vi.mock('../../translate/TranslateWindow', () => ({
 describe('HomeWindow', () => {
   beforeEach(() => {
     state.quickAssistantId = ''
+    state.saveConversations = false
+    state.streamStatus = undefined
     state.sendMessage.mockClear()
     state.stopChat.mockClear()
     state.setMessages.mockClear()
     state.resetExecutionMessages.mockClear()
     state.clearExecutionMessages.mockClear()
     state.resetTemporaryTopic.mockClear()
+    state.persistTemporaryTopic.mockReset().mockResolvedValue(undefined)
   })
 
   it('renders the input surface in model-only quick assistant mode', () => {
@@ -165,5 +191,43 @@ describe('HomeWindow', () => {
 
     expect(screen.getByTestId('quick-input')).toHaveValue('hello')
     expect(screen.queryByTestId('clipboard-preview')).not.toBeInTheDocument()
+  })
+
+  it('saves the first completed conversation under the selected assistant', async () => {
+    const user = userEvent.setup()
+    state.quickAssistantId = 'assistant-1'
+    state.saveConversations = true
+    state.streamStatus = 'streaming'
+    const { rerender } = render(<HomeWindow draggable={false} />)
+
+    await user.type(screen.getByTestId('quick-input'), 'First question')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+
+    state.streamStatus = 'error'
+    rerender(<HomeWindow draggable={false} />)
+    expect(state.persistTemporaryTopic).not.toHaveBeenCalled()
+
+    state.streamStatus = 'done'
+    rerender(<HomeWindow draggable={false} />)
+
+    await waitFor(() => {
+      expect(state.persistTemporaryTopic).toHaveBeenCalledWith('First question')
+    })
+  })
+
+  it('keeps model-only conversations temporary when the saved preference is enabled', async () => {
+    const user = userEvent.setup()
+    state.saveConversations = true
+    state.streamStatus = 'streaming'
+    const { rerender } = render(<HomeWindow draggable={false} />)
+
+    await user.type(screen.getByTestId('quick-input'), 'Model question')
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+    state.streamStatus = 'done'
+    rerender(<HomeWindow draggable={false} />)
+
+    await waitFor(() => {
+      expect(state.persistTemporaryTopic).not.toHaveBeenCalled()
+    })
   })
 })

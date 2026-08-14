@@ -8233,6 +8233,8 @@
       "click_tray_to_show": "Cliquez sur l'icône dans la barre d'état système pour démarrer",
       "enable_quick_assistant": "Activer l'assistant rapide",
       "read_clipboard_at_startup": "Lire le presse-papiers au démarrage",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Assistant Rapide",
       "use_shortcut_to_show": "Cliquez avec le bouton droit sur l'icône dans la barre d'état système ou utilisez un raccourci clavier pour démarrer"
     },

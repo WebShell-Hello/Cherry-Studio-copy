@@ -8233,6 +8233,8 @@
       "click_tray_to_show": "Haz clic en el icono de la bandeja para iniciar",
       "enable_quick_assistant": "Habilitar Asistente Rápido",
       "read_clipboard_at_startup": "Leer portapapeles al iniciar",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Asistente Rápido",
       "use_shortcut_to_show": "Haz clic derecho en el icono de la bandeja o usa un atajo de teclado para iniciar"
     },

@@ -8241,6 +8241,8 @@
       "click_tray_to_show": "Click the tray icon to start",
       "enable_quick_assistant": "Enable Quick Assistant",
       "read_clipboard_at_startup": "Read clipboard at startup",
+      "save_conversations": "Save conversations to assistant history",
+      "save_conversations_tooltip": "Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Quick Assistant",
       "use_shortcut_to_show": "Right-click the tray icon or use shortcuts to start"
     },

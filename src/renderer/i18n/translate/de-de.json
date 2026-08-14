@@ -8233,6 +8233,8 @@
       "click_tray_to_show": "Klicken auf Tray-Symbol zum Starten",
       "enable_quick_assistant": "Schnellassistent aktivieren",
       "read_clipboard_at_startup": "Zwischenablage beim Start lesen",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Schnellassistent",
       "use_shortcut_to_show": "Rechtsklick auf Tray-Icon oder Shortcut zum Starten"
     },
