@@ -6,6 +6,7 @@ import AgentMemoryServer from '@main/ai/mcp/servers/agentMemory'
 import AssistantServer, { SUPPORT_ASSISTANT_TOOL_NAMES } from '@main/ai/mcp/servers/assistant'
 import { AssistantFileToolsServer } from '@main/ai/mcp/servers/AssistantFileToolsServer'
 import CherryBuiltinToolsServer from '@main/ai/mcp/servers/cherryBuiltinTools'
+import McpManagerServer from '@main/ai/mcp/servers/mcpManager'
 import SkillsServer from '@main/ai/mcp/servers/skills'
 import { resolveKnowledgeBaseScope } from '@main/ai/utils/knowledgeScope'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -76,6 +77,10 @@ export function buildAgentMcpServers(
   }
   if (agent.configuration?.builtin_role !== BUILTIN_AGENT_ROLE.SUPPORT) {
     servers.skills = { name: 'skills', instance: new SkillsServer(agent.id).mcpServer }
+  }
+  servers['mcp-manager'] = {
+    name: 'mcp-manager',
+    instance: new McpManagerServer(agent.id).mcpServer
   }
 
   if (assistantMcpEnabled) {
