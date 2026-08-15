@@ -5485,6 +5485,9 @@
     "clipboard": {
       "empty": "Clipboard is empty"
     },
+    "errors": {
+      "save_conversation_failed": "This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Answer this question",
       "explanation": "Explanation",

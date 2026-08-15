@@ -5480,6 +5480,9 @@
     "clipboard": {
       "empty": "Το πινάκιδα κόπων είναι άδειο"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Απάντηση σ' αυτή την ερώτηση",
       "explanation": "Εξήγηση",

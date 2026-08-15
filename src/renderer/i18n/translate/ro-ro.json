@@ -5480,6 +5480,9 @@
     "clipboard": {
       "empty": "Clipboardul este gol"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Răspunde la această întrebare",
       "explanation": "Explicație",

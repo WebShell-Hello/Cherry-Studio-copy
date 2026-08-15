@@ -5480,6 +5480,9 @@
     "clipboard": {
       "empty": "剪貼簿為空"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "回答此問題",
       "explanation": "解釋說明",

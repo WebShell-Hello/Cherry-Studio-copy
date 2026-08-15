@@ -5480,6 +5480,9 @@
     "clipboard": {
       "empty": "Буфер обмена пуст"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Ответить на этот вопрос",
       "explanation": "Объяснение",

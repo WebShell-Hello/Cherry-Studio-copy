@@ -5485,6 +5485,9 @@
     "clipboard": {
       "empty": "剪贴板为空"
     },
+    "errors": {
+      "save_conversation_failed": "无法保存此对话。请在开始新对话前重试。"
+    },
     "feature": {
       "chat": "回答此问题",
       "explanation": "解释说明",
