@@ -411,8 +411,8 @@
     }
   ],
   "providers": {
-    "version": "7dd1ae83c85245f9",
-    "count": 62,
+    "version": "545c86bc5def50f5",
+    "count": 63,
     "entries": [
       {
         "id": "cherryin",
@@ -445,6 +445,10 @@
       {
         "id": "deepseek",
         "name": "deepseek"
+      },
+      {
+        "id": "dots",
+        "name": "Dots Studio"
       },
       {
         "id": "alayanew",
