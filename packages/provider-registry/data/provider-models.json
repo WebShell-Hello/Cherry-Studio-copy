@@ -9173,6 +9173,28 @@
       "providerId": "dmxapi"
     },
     {
+      "apiModelId": "dots3-note-prev",
+      "endpointTypes": ["openai-chat-completions"],
+      "modelId": "dots-3-note-preview",
+      "parameterSupport": {
+        "frequencyPenalty": false,
+        "maxTokens": true,
+        "presencePenalty": false,
+        "stopSequences": true,
+        "systemMessage": true,
+        "temperature": {
+          "supported": true
+        },
+        "topK": {
+          "supported": false
+        },
+        "topP": {
+          "supported": true
+        }
+      },
+      "providerId": "dots"
+    },
+    {
       "endpointTypes": ["openai-chat-completions"],
       "modelId": "deepseek-r1",
       "providerId": "doubao"
@@ -22235,6 +22257,37 @@
         }
       },
       "providerId": "openrouter"
+    },
+    {
+      "apiModelId": "dots-studio/dots-3-note-preview:free",
+      "capabilities": {
+        "add": ["structured-output"],
+        "remove": ["audio-recognition", "video-recognition"]
+      },
+      "inputModalities": ["text", "image"],
+      "limits": {
+        "contextWindow": 512000
+      },
+      "modelId": "dots-3-note-preview",
+      "pricing": {
+        "input": {
+          "currency": "USD",
+          "perMillionTokens": 0
+        },
+        "output": {
+          "currency": "USD",
+          "perMillionTokens": 0
+        }
+      },
+      "providerId": "openrouter",
+      "reason": "OpenRouter exposes structured output with text/image input and a 512K context window",
+      "reasoningContracts": {
+        "openai-chat-completions": {
+          "support": {
+            "controls": []
+          }
+        }
+      }
     },
     {
       "apiModelId": "baidu/ernie-4.5-vl-424b-a47b",
@@ -36435,5 +36488,5 @@
       "providerId": "zhipu"
     }
   ],
-  "version": "1262159b75dd6986"
+  "version": "ec1796fec96ccceb"
 }
