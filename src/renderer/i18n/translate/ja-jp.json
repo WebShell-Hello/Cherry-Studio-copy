@@ -662,13 +662,16 @@
           },
           "auto": {
             "description": "通常の確認なしで実行します。安全チェックが危険な操作をブロックします。",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "自動で承認",
-            "warning": "対応するモデルが必要です。他のモデルでは無視されるか、確認を求め続ける場合があります。"
+            "warning": "対応するモデルが必要です。他のモデルでは無視されるか、確認を求め続ける場合があります。",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "権限チェックをスキップします。ファイルの削除やネットワークの使用が可能です。",
             "title": "フルアクセス",
-            "warning": "注意して使用してください — すべてのツールは承認なしで実行されます。"
+            "warning": "注意して使用してください — すべてのツールは承認なしで実行されます。",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "モードを切り替えると、自動承認されたツールが更新されます。",
@@ -2666,7 +2669,6 @@
       "503": "サービスが利用できません。後でもう一度試してください",
       "504": "ゲートウェイタイムアウトが発生しました。後でもう一度試してください"
     },
-    "image_unreadable_for_non_vision_model": "選択されたモデルは画像に対応しておらず、Cherry Studioは添付ファイルから読み取り可能なテキストを抽出できませんでした。画像対応モデルを選択するか、画像を削除して再試行してください。",
     "lastError": "最後のエラー",
     "maxEmbeddingsPerCall": "1回の呼び出しでの最大埋め込み数",
     "message": "エラーメッセージ",
@@ -3217,6 +3219,8 @@
         "delete_confirm_title": "選択したデータソースを削除しますか？",
         "loaded_only_hint": "読み込まれたアイテムのみに適用されます（合計{{total}}件）",
         "reindex": "再インデックス",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "{{count}} 件選択"
       },
       "chunks_count": "{{count}} チャンク",
@@ -3552,6 +3556,12 @@
               "claude_code": "高度：Claude Agent",
               "dsh": "[to be translated]:DeepSeek Harness",
               "pi": "高速：Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
+
             }
           },
           "small_model": {
@@ -5442,6 +5452,7 @@
     "grok": "Grok",
     "grok-cli": "Grok CLI",
     "groq": "Groq",
+    "huawei-maas": "[to be translated]:Huawei Cloud MaaS",
     "huggingface": "Hugging Face",
     "hunyuan": "Tencent Hunyuan",
     "hyperbolic": "Hyperbolic",

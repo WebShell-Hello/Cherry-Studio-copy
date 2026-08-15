@@ -662,13 +662,16 @@
           },
           "auto": {
             "description": "Läuft ohne routinemäßige Rückfragen. Eine Sicherheitsprüfung blockiert riskante Aktionen.",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "Für mich genehmigen",
-            "warning": "Erfordert ein Modell, das dies unterstützt; andere ignorieren den Modus möglicherweise oder fragen weiterhin nach."
+            "warning": "Erfordert ein Modell, das dies unterstützt; andere ignorieren den Modus möglicherweise oder fragen weiterhin nach.",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "Überspringt Berechtigungsprüfungen. Kann Dateien löschen und das Netzwerk nutzen.",
             "title": "Vollzugriff",
-            "warning": "Gefahr: Alle Tools werden ohne Genehmigung ausgeführt."
+            "warning": "Gefahr: Alle Tools werden ohne Genehmigung ausgeführt.",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "Das Wechseln des Modus aktualisiert die automatisch vorab autorisierten Tools.",
@@ -2666,7 +2669,6 @@
       "503": "Dienst nicht verfügbar. Bitte versuchen Sie es später erneut",
       "504": "Gateway-Timeout. Bitte versuchen Sie es später erneut"
     },
-    "image_unreadable_for_non_vision_model": "Das ausgewählte Modell unterstützt keine Bilder, und Cherry Studio konnte keinen lesbaren Text aus dem Anhang extrahieren. Wählen Sie ein bildfähiges Modell oder entfernen Sie das Bild und versuchen Sie es erneut.",
     "lastError": "Letzter Fehler",
     "maxEmbeddingsPerCall": "Maximale Embeddings pro Aufruf",
     "message": "Fehlermeldung",
@@ -3217,6 +3219,8 @@
         "delete_confirm_title": "Ausgewählte Datenquellen löschen?",
         "loaded_only_hint": "Gilt nur für geladene Elemente (insgesamt {{total}})",
         "reindex": "Neuindizierung",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "{{count}} ausgewählt"
       },
       "chunks_count": "{{count}} Chunks",
@@ -3552,6 +3556,12 @@
               "claude_code": "Erweitert: Claude Agent",
               "dsh": "[to be translated]:DeepSeek Harness",
               "pi": "Schnell: Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
+
             }
           },
           "small_model": {
@@ -5442,6 +5452,7 @@
     "grok": "Grok",
     "grok-cli": "Grok CLI",
     "groq": "Groq",
+    "huawei-maas": "[to be translated]:Huawei Cloud MaaS",
     "huggingface": "Hugging Face",
     "hunyuan": "Tencent Hunyuan",
     "hyperbolic": "Hyperbolic",

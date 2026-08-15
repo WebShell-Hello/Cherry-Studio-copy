@@ -662,13 +662,16 @@
           },
           "auto": {
             "description": "Εκτελείται χωρίς συνήθεις ερωτήσεις. Ένας έλεγχος ασφαλείας μπλοκάρει επικίνδυνες ενέργειες.",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "Έγκριση για μένα",
-            "warning": "Απαιτεί μοντέλο που το υποστηρίζει· άλλα μοντέλα ενδέχεται να το αγνοήσουν ή να συνεχίσουν να ρωτούν."
+            "warning": "Απαιτεί μοντέλο που το υποστηρίζει· άλλα μοντέλα ενδέχεται να το αγνοήσουν ή να συνεχίσουν να ρωτούν.",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "Παρακάμπτει τους ελέγχους δικαιωμάτων. Μπορεί να διαγράψει αρχεία και να χρησιμοποιήσει το δίκτυο.",
             "title": "Πλήρης πρόσβαση",
-            "warning": "Χρησιμοποιήστε με προσοχή — όλα τα εργαλεία θα εκτελεστούν χωρίς να ζητηθεί έγκριση."
+            "warning": "Χρησιμοποιήστε με προσοχή — όλα τα εργαλεία θα εκτελεστούν χωρίς να ζητηθεί έγκριση.",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "Η αλλαγή λειτουργιών ενημερώνει τα εργαλεία που εγκρίνονται αυτόματα.",
@@ -2666,7 +2669,6 @@
       "503": "Η υπηρεσία δεν είναι διαθέσιμη, παρακαλώ δοκιμάστε ξανά",
       "504": "Υπερχρονισμός φάρων, παρακαλώ δοκιμάστε ξανά"
     },
-    "image_unreadable_for_non_vision_model": "Το επιλεγμένο μοντέλο δεν υποστηρίζει εικόνες και το Cherry Studio δεν μπόρεσε να εξάγει αναγνώσιμο κείμενο από το συνημμένο. Επιλέξτε ένα μοντέλο που υποστηρίζει όραση ή αφαιρέστε την εικόνα και δοκιμάστε ξανά.",
     "lastError": "Τελευταίο σφάλμα",
     "maxEmbeddingsPerCall": "Μέγιστες ενσωματώσεις ανά κλήση",
     "message": "Μήνυμα σφάλματος",
@@ -3217,6 +3219,8 @@
         "delete_confirm_title": "Διαγραφή επιλεγμένων πηγών δεδομένων;",
         "loaded_only_hint": "Ισχύει μόνο για φορτωμένα στοιχεία ({{total}} συνολικά)",
         "reindex": "Επανεισαγωγή ευρετηρίου",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "{{count}} επιλεγμένα"
       },
       "chunks_count": "{{count}} κομμάτια",
@@ -3552,6 +3556,12 @@
               "claude_code": "Προηγμένο: Claude Agent",
               "dsh": "[to be translated]:DeepSeek Harness",
               "pi": "Γρήγορο: Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
+
             }
           },
           "small_model": {
@@ -5442,6 +5452,7 @@
     "grok": "Grok",
     "grok-cli": "Grok CLI",
     "groq": "Groq",
+    "huawei-maas": "[to be translated]:Huawei Cloud MaaS",
     "huggingface": "Hugging Face",
     "hunyuan": "Tencent Hunyuan",
     "hyperbolic": "Hyperbolic",
