@@ -130,6 +130,7 @@
     "vitest": "^3.2.7"
   },
   "sideEffects": [
+    "**/components/composites/markdown/styles.ts",
     "**/*.css"
   ],
   "engines": {
