@@ -1,7 +1,6 @@
 import { application } from '@application'
 import { mcpServerService } from '@data/services/McpServerService'
 import { loggerService } from '@logger'
-import { redactServerKey } from '@main/ai/mcp/McpRuntimeService'
 import { BaseService, DependsOn, Emitter, type Event, Injectable, Phase, ServicePhase } from '@main/core/lifecycle'
 import { withSpanFunc } from '@mcp-trace/trace-core'
 import type { Tool as SDKTool } from '@modelcontextprotocol/sdk/types'
@@ -11,6 +10,7 @@ import type { McpServer } from '@shared/data/types/mcpServer'
 import type { McpPrompt, McpResource, McpTool } from '@shared/types/mcp'
 import * as z from 'zod'
 
+import { redactCacheKey } from './mcpRedact'
 import { buildMcpToolWireId } from './mcpToolId'
 
 const logger = loggerService.withContext('McpCatalogService')
@@ -44,15 +44,6 @@ const MCP_TOOL_OUTPUT_SCHEMA = z
     required: z.array(z.string()).optional()
   })
   .loose()
-
-// Cache keys embed the serialized server config — log them with the serverKey portion
-// redacted instead of raw (same class of leak as #18648, at debug level).
-function redactCacheKey(cacheKey: string): string {
-  const separator = cacheKey.indexOf(':')
-  return separator === -1
-    ? redactServerKey(cacheKey)
-    : `${cacheKey.slice(0, separator + 1)}${redactServerKey(cacheKey.slice(separator + 1))}`
-}
 
 function withCache<T extends unknown[], R>(
   fn: (...args: T) => Promise<R>,
