@@ -340,10 +340,7 @@
         "label": "Thông tin phiên",
         "more": "+{{count}} nữa",
         "no_artifacts": "Không có sản phẩm giao nộo nào được khai báo",
-        "no_subagents": "Không có Agent phụ",
-        "shell_tasks": "Lệnh nền",
-        "subagents": "Agent phụ",
-        "workflows": "Quy trình làm việc"
+        "no_subagents": "Không có Agent phụ"
       },
       "status": {
         "activity": "Hoạt động",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "Không thể dừng tác vụ",
         "task_count": "{{completed}} / {{total}} hoàn thành",
         "tasks": "Nhiệm vụ",
-        "tool_uses_one": "{{count}} lệnh gọi công cụ",
-        "tool_uses_other": "{{count}} lệnh gọi công cụ",
         "tools_active": "Hoạt động",
         "tools_done": "Xong",
         "tools_failed": "Thất bại",

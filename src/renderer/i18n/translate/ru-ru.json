@@ -340,10 +340,7 @@
         "label": "Информация о сессии",
         "more": "+{{count}} ещё",
         "no_artifacts": "Нет заявленных результатов",
-        "no_subagents": "Без субагентов",
-        "shell_tasks": "Фоновые команды",
-        "subagents": "Субагенты",
-        "workflows": "Рабочие процессы"
+        "no_subagents": "Без субагентов"
       },
       "status": {
         "activity": "Деятельность",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "Не удалось остановить задачу",
         "task_count": "{{completed}} / {{total}} завершено",
         "tasks": "Задачи",
-        "tool_uses_one": "{{count}} вызов инструмента",
-        "tool_uses_other": "{{count}} вызова инструмента",
         "tools_active": "Активный",
         "tools_done": "Готово",
         "tools_failed": "Не удалось",

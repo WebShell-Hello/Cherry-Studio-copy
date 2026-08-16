@@ -340,10 +340,7 @@
         "label": "Informações da sessão",
         "more": "+{{count}} mais",
         "no_artifacts": "Nenhum entregável declarado",
-        "no_subagents": "Sem subagentes",
-        "shell_tasks": "Comandos em segundo plano",
-        "subagents": "Subagentes",
-        "workflows": "Fluxos de trabalho"
+        "no_subagents": "Sem subagentes"
       },
       "status": {
         "activity": "Atividade",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "Falha ao parar a tarefa",
         "task_count": "{{completed}} / {{total}} concluído",
         "tasks": "Tarefas",
-        "tool_uses_one": "{{count}} chamada de ferramenta",
-        "tool_uses_other": "{{count}} chamadas de ferramenta",
         "tools_active": "Ativo",
         "tools_done": "Feito",
         "tools_failed": "Falhou",

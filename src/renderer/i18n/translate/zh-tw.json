@@ -340,10 +340,7 @@
         "label": "任務資訊",
         "more": "還有 {{count}} 項",
         "no_artifacts": "目前沒有宣告產物",
-        "no_subagents": "目前沒有子 Agent",
-        "shell_tasks": "背景指令",
-        "subagents": "子 Agent",
-        "workflows": "工作流程"
+        "no_subagents": "目前沒有子 Agent"
       },
       "status": {
         "activity": "活動",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "無法停止任務",
         "task_count": "{{completed}} / {{total}} 完成",
         "tasks": "任務",
-        "tool_uses_one": "{{count}} 個工具呼叫",
-        "tool_uses_other": "{{count}} 個工具呼叫",
         "tools_active": "活躍",
         "tools_done": "完成",
         "tools_failed": "失敗",

@@ -340,10 +340,7 @@
         "label": "Πληροφορίες συνεδρίας",
         "more": "+{{count}} ακόμα",
         "no_artifacts": "Καμία δηλωμένη παράδοση",
-        "no_subagents": "Καμία υπο-αντιπροσωπεία",
-        "shell_tasks": "Εντολές παρασκηνίου",
-        "subagents": "Υπο-πράκτορες",
-        "workflows": "Ροές εργασίας"
+        "no_subagents": "Καμία υπο-αντιπροσωπεία"
       },
       "status": {
         "activity": "Δραστηριότητα",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "Αποτυχία διακοπής εργασίας",
         "task_count": "{{completed}} / {{total}} ολοκληρώθηκαν",
         "tasks": "Εργασίες",
-        "tool_uses_one": "{{count}} κλήση εργαλείου",
-        "tool_uses_other": "{{count}} κλήσεις εργαλείων",
         "tools_active": "Ενεργός",
         "tools_done": "Έγινε",
         "tools_failed": "Απέτυχε",

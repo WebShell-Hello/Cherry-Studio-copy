@@ -340,10 +340,7 @@
         "label": "セッション情報",
         "more": "+{{count}} 件",
         "no_artifacts": "宣言された成果物なし",
-        "no_subagents": "サブエージェントなし",
-        "shell_tasks": "バックグラウンドコマンド",
-        "subagents": "サブエージェント",
-        "workflows": "ワークフロー"
+        "no_subagents": "サブエージェントなし"
       },
       "status": {
         "activity": "活動",
@@ -358,8 +355,6 @@
         "stop_run_task_failed": "タスクの停止に失敗しました",
         "task_count": "{{completed}} / {{total}} 完了",
         "tasks": "タスク",
-        "tool_uses_one": "{{count}} ツール呼び出し",
-        "tool_uses_other": "{{count}} 回のツール呼び出し",
         "tools_active": "アクティブ",
         "tools_done": "完了",
         "tools_failed": "失敗",
