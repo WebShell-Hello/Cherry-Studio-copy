@@ -332,6 +332,13 @@
       "defaultChatEndpoint": "openai-chat-completions",
       "description": "Dots Studio - AI model provider",
       "endpointConfigs": {
+        "anthropic-messages": {
+          "adapterFamily": "anthropic",
+          "baseUrl": "https://note3-prev-api.askdiandian.com",
+          "reasoningFormat": {
+            "type": "anthropic"
+          }
+        },
         "openai-chat-completions": {
           "adapterFamily": "openai-compatible",
           "baseUrl": "https://note3-prev-api.askdiandian.com",
@@ -2124,5 +2131,5 @@
       "presetProviderId": "minimax"
     }
   ],
-  "version": "545c86bc5def50f5"
+  "version": "26b42b0f96650816"
 }

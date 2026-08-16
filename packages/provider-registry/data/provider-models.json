@@ -9174,7 +9174,7 @@
     },
     {
       "apiModelId": "dots3-note-prev",
-      "endpointTypes": ["openai-chat-completions"],
+      "endpointTypes": ["openai-chat-completions", "anthropic-messages"],
       "modelId": "dots-3-note-preview",
       "parameterSupport": {
         "frequencyPenalty": false,
@@ -36488,5 +36488,5 @@
       "providerId": "zhipu"
     }
   ],
-  "version": "ec1796fec96ccceb"
+  "version": "3eb3cb2812dc88f7"
 }
