@@ -9,6 +9,7 @@
       }
     },
     "session": {
+      "new": "Sarcină nouă",
       "workspace_status": {
         "inaccessible": "Calea către spațiul de lucru nu este accesibilă: {{path}}",
         "missing": "Calea către spațiul de lucru nu există: {{path}}",
@@ -79,6 +80,11 @@
     "zoomIn": "Mărește",
     "zoomOut": "Micșorează"
   },
+  "chat": {
+    "conversation": {
+      "new": "Conversație nouă"
+    }
+  },
   "common": {
     "copy": "Copiază",
     "cut": "Decupează",
@@ -111,6 +117,16 @@
     "errors": {
       "document_size_limit_exceeded": "Serviciul curent de analiză a documentelor necesită fișiere mai mici de {{maxSize}}. Comprimă sau împarte acest fișier, apoi adaugă-l din nou.",
       "pdf_page_limit_exceeded": "Acest PDF depășește limita de {{maxPages}} pagini pentru serviciul curent de analiză a documentelor. Împarte manual PDF-ul, apoi adaugă-l din nou."
+    }
+  },
+  "notification": {
+    "action_required": {
+      "agent": "Agentul are nevoie de intervenția ta",
+      "assistant": "Asistentul are nevoie de intervenția ta"
+    },
+    "completion": {
+      "agent": "Sarcina agentului a fost finalizată",
+      "assistant": "Răspunsul asistentului a fost finalizat"
     }
   },
   "openclaw": {

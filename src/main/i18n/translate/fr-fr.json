@@ -9,6 +9,7 @@
       }
     },
     "session": {
+      "new": "Nouvelle tâche",
       "workspace_status": {
         "inaccessible": "Le chemin de l'espace de travail n'est pas accessible : {{path}}",
         "missing": "Le chemin de l'espace de travail n'existe pas : {{path}}",
@@ -79,6 +80,11 @@
     "zoomIn": "Zoom Avant",
     "zoomOut": "Dézoomer"
   },
+  "chat": {
+    "conversation": {
+      "new": "Nouvelle conversation"
+    }
+  },
   "common": {
     "copy": "Copier",
     "cut": "Couper",
@@ -111,6 +117,16 @@
     "errors": {
       "document_size_limit_exceeded": "Le service actuel d’analyse de documents exige des fichiers inférieurs à {{maxSize}}. Compressez ou fractionnez ce fichier, puis ajoutez-le à nouveau.",
       "pdf_page_limit_exceeded": "Ce PDF dépasse la limite de {{maxPages}} pages du service actuel d’analyse de documents. Fractionnez le PDF manuellement, puis ajoutez-le à nouveau."
+    }
+  },
+  "notification": {
+    "action_required": {
+      "agent": "L’agent a besoin de votre intervention",
+      "assistant": "L’assistant a besoin de votre intervention"
+    },
+    "completion": {
+      "agent": "Tâche de l'agent terminée",
+      "assistant": "Réponse de l'assistant terminée"
     }
   },
   "openclaw": {

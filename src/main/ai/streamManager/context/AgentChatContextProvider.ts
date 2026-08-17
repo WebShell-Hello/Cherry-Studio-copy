@@ -41,6 +41,7 @@ function toReservedAgentUIMessage(row: AgentSessionMessageEntity): CherryUIMessa
 
 export class AgentChatContextProvider implements ChatContextProvider {
   readonly name = 'agent-session'
+  readonly isPersistentConversation = true
 
   canHandle(topicId: string): boolean {
     return isAgentSessionTopic(topicId)
@@ -56,7 +57,6 @@ export class AgentChatContextProvider implements ChatContextProvider {
     }
 
     const sessionId = extractAgentSessionId(req.topicId)
-
     const session = agentSessionService.getById(sessionId)
     if (!session.agentId) {
       throw new Error(`Cannot dispatch on orphan session ${sessionId} — its agent was deleted`)

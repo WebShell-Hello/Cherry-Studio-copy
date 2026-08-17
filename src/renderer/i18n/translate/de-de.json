@@ -4849,7 +4849,7 @@
       "error": "{{error}}",
       "success": "{{type}} erfolgreich zur Wissensdatenbank hinzugefügt"
     },
-    "tip": "Bei erfolgreicher Antwort wird nur für Nachrichten über 30 Sekunden eine Benachrichtigung angezeigt"
+    "tip": "Dieser Schalter steuert Systembenachrichtigungen für Abschlüsse und Antwortanforderungen, wenn Cherry Studio im Hintergrund läuft. In-App-Karten sind immer aktiviert."
   },
   "ocr": {
     "processing": "OCR wird verarbeitet..."
@@ -7794,7 +7794,7 @@
     },
     "no_provider_selected": "Kein Anbieter ausgewählt",
     "notification": {
-      "assistant": "Assistenten-Nachrichten",
+      "assistant": "Agent- und Assistentenbenachrichtigungen",
       "backup": "Sicherung",
       "knowledge_embed": "Wissensdatenbank",
       "title": "Benachrichtigungen",

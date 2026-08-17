@@ -9,6 +9,7 @@
       }
     },
     "session": {
+      "new": "Nueva tarea",
       "workspace_status": {
         "inaccessible": "La ruta del espacio de trabajo no es accesible: {{path}}",
         "missing": "La ruta del espacio de trabajo no existe: {{path}}",
@@ -79,6 +80,11 @@
     "zoomIn": "Acercar",
     "zoomOut": "Alejar"
   },
+  "chat": {
+    "conversation": {
+      "new": "Nuevo chat"
+    }
+  },
   "common": {
     "copy": "Copiar",
     "cut": "Cortar",
@@ -111,6 +117,16 @@
     "errors": {
       "document_size_limit_exceeded": "El servicio actual de análisis de documentos requiere archivos de menos de {{maxSize}}. Comprime o divide este archivo y vuelve a añadirlo.",
       "pdf_page_limit_exceeded": "Este PDF supera el límite de {{maxPages}} páginas del servicio actual de análisis de documentos. Divide el PDF manualmente y vuelve a añadirlo."
+    }
+  },
+  "notification": {
+    "action_required": {
+      "agent": "El agente necesita tu intervención",
+      "assistant": "El asistente necesita tu intervención"
+    },
+    "completion": {
+      "agent": "Tarea del agente completada",
+      "assistant": "Respuesta del asistente completada"
     }
   },
   "openclaw": {

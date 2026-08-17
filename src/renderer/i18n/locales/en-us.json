@@ -4883,7 +4883,7 @@
       "error": "{{error}}",
       "success": "Successfully added {{type}} to the knowledge base"
     },
-    "tip": "If the response is successful, then only messages exceeding 30 seconds will trigger a reminder"
+    "tip": "This switch controls completion and response-request system notifications when Cherry Studio is in the background. In-app cards are always enabled."
   },
   "ocr": {
     "processing": "OCR processing..."
@@ -7831,7 +7831,7 @@
     },
     "no_provider_selected": "Provider not selected",
     "notification": {
-      "assistant": "Assistant Message",
+      "assistant": "Agent & Assistant Notifications",
       "backup": "Backup Message",
       "knowledge_embed": "KnowledgeBase Message",
       "title": "Notifications",
