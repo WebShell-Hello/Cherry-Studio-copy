@@ -4573,6 +4573,12 @@
         "title": "非表示"
       }
     },
+    "split": {
+      "already_open": "Already shown in the other pane",
+      "apps_unsupported": "not supported yet",
+      "close": "Close split view",
+      "open": "Split view"
+    },
     "title": "ミニアプリ",
     "unpin_failed": "ミニアプリのピン留め解除に失敗しました",
     "update_partial_failure": "{{total}}件中{{failed}}件の更新に失敗しました"
