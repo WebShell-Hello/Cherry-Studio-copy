@@ -662,13 +662,16 @@
           },
           "auto": {
             "description": "Работает без обычных запросов. Проверка безопасности блокирует рискованные действия.",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "Одобрять за меня",
-            "warning": "Требуется модель с поддержкой этого режима; другие могут игнорировать его или продолжать спрашивать."
+            "warning": "Требуется модель с поддержкой этого режима; другие могут игнорировать его или продолжать спрашивать.",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "Пропускает проверки разрешений. Может удалять файлы и использовать сеть.",
             "title": "Полный доступ",
-            "warning": "Использовать с осторожностью — все инструменты будут запущены без запроса подтверждения."
+            "warning": "Использовать с осторожностью — все инструменты будут запущены без запроса подтверждения.",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "Переключение режимов обновляет автоматически одобренные инструменты.",
@@ -2666,7 +2669,6 @@
       "503": "Серверная ошибка. Пожалуйста, попробуйте позже",
       "504": "Серверная ошибка. Пожалуйста, попробуйте позже"
     },
-    "image_unreadable_for_non_vision_model": "Выбранная модель не поддерживает изображения, а Cherry Studio не удалось извлечь читаемый текст из вложения. Выберите модель с поддержкой зрения или удалите изображение и повторите попытку.",
     "lastError": "Последняя ошибка",
     "maxEmbeddingsPerCall": "Максимум эмбеддингов за вызов",
     "message": "Сообщение об ошибке",
@@ -3217,6 +3219,8 @@
         "delete_confirm_title": "Удалить выбранные источники данных?",
         "loaded_only_hint": "Применяется только к загруженным элементам (всего {{total}})",
         "reindex": "Переиндексация",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "{{count}} выбрано"
       },
       "chunks_count": "{{count}} частей",
@@ -3552,6 +3556,11 @@
               "claude_code": "Расширенный: Claude Agent",
               "dsh": "[to be translated]:DeepSeek Harness",
               "pi": "Быстрый: Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
             }
           },
           "small_model": {
@@ -5442,6 +5451,7 @@
     "grok": "Grok",
     "grok-cli": "Grok CLI",
     "groq": "Groq",
+    "huawei-maas": "[to be translated]:Huawei Cloud MaaS",
     "huggingface": "Hugging Face",
     "hunyuan": "Tencent Hunyuan",
     "hyperbolic": "Hyperbolic",
