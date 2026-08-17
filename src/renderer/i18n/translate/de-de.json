@@ -7843,23 +7843,59 @@
     },
     "prompts": {
       "add": "Prompt hinzufügen",
+      "binding": {
+        "bind": "[to be translated]:Bind prompt",
+        "manageTargets": "[to be translated]:Manage targets for {{title}}",
+        "noLinked": "[to be translated]:No quick phrases linked",
+        "noMore": "[to be translated]:No more prompts available",
+        "noTargets": "[to be translated]:No bound targets",
+        "remove": "[to be translated]:Remove quick phrase {{title}}",
+        "search": "[to be translated]:Search prompts",
+        "searchTargets": "[to be translated]:Search assistants or agents",
+        "tabTitle": "[to be translated]:Quick Phrases",
+        "targetCount": "[to be translated]:{{count}} targets",
+        "targets": "[to be translated]:Available to",
+        "unassigned": "[to be translated]:Not assigned"
+      },
       "contentLabel": "Inhalt",
       "contentPlaceholder": "Geben Sie den Prompt-Inhalt ein. Unterstützt ${variables}; drücken Sie die Tabulatortaste, um zwischen Variablen zu wechseln. Beispiel:\nHelfen Sie mir, eine Route von ${from} nach ${to} zu planen und senden Sie sie an ${email}.",
       "delete": "Prompt löschen",
       "deleteConfirm": "Der Prompt wird dauerhaft gelöscht. Fortfahren?",
+      "deleteGlobalConfirm": "[to be translated]:This global prompt is available in every context. Deleting it removes it everywhere and cannot be undone. Continue?",
+      "deleteRestrictedConfirm": "[to be translated]:This restricted prompt may be shared by multiple contexts. Deleting it removes it from every linked context and cannot be undone. Continue?",
+      "deleteSharedConfirm": "[to be translated]:This prompt is shared by {{count}} contexts. Deleting it removes it from all of them and cannot be undone. Continue?",
       "edit": "Prompt bearbeiten",
       "errors": {
+        "bindFailed": "[to be translated]:Failed to link prompt",
         "createFailed": "Fehler beim Erstellen der Eingabeaufforderung",
         "deleteFailed": "Fehler beim Löschen der Eingabeaufforderung",
+        "loadBindingsFailed": "[to be translated]:Failed to load available targets",
         "loadFailed": "Fehler beim Laden der Aufforderungen",
         "reorderFailed": "Fehler beim Neuanordnen der Eingabeaufforderungen",
+        "unbindFailed": "[to be translated]:Failed to unlink prompt",
         "updateFailed": "Fehler beim Aktualisieren der Eingabeaufforderung"
       },
       "manage": "Prompts verwalten",
+      "noPrompts": "[to be translated]:No prompts",
+      "reorder": "[to be translated]:Drag to reorder {{title}}",
+      "searchPlaceholder": "[to be translated]:Search prompt titles or content",
       "title": "Prompt-Verwaltung",
       "titleLabel": "Titel",
       "titlePlaceholder": "Geben Sie einen Titel für den Prompt ein",
-      "variablePlaceholder": "${variable}"
+      "variablePlaceholder": "${variable}",
+      "visibility": {
+        "global": {
+          "badge": "[to be translated]:Global",
+          "title": "[to be translated]:Every context"
+        },
+        "label": "[to be translated]:Availability",
+        "makeGlobalConfirmDescription": "[to be translated]:Making this prompt global removes its {{count}} restricted links. Continue?",
+        "makeGlobalConfirmTitle": "[to be translated]:Make prompt global?",
+        "restricted": {
+          "badge": "[to be translated]:Restricted",
+          "title": "[to be translated]:Selected contexts"
+        }
+      }
     },
     "provider": {
       "add": {
