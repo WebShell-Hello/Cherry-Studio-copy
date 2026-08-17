@@ -1418,6 +1418,7 @@ export async function buildSystemPrompt(
   agentsMdContext?: string
 ): Promise<ClaudeCodeSettings['systemPrompt']> {
   const isAssistant = agent.configuration?.builtin_role === BUILTIN_AGENT_ROLE.ASSISTANT
+  const isSupport = agent.configuration?.builtin_role === BUILTIN_AGENT_ROLE.SUPPORT
   const unavailableTools = new Set(disallowedTools)
   const isLookupEnabled = (toolName: string) => !unavailableTools.has(toCherryBuiltinRuntimeName(toolName))
   const citationsGuidance = buildCitationsGuidance({
@@ -1443,7 +1444,7 @@ export async function buildSystemPrompt(
 
   // Claude owns only the SDK mapping. Cherry policy and ordering are runtime-neutral.
   if (prompt.base.kind === 'native') {
-    return { type: 'preset', preset: 'claude_code', append: prompt.append }
+    return isSupport ? prompt.append : { type: 'preset', preset: 'claude_code', append: prompt.append }
   }
   return prompt.base.content ? `${prompt.base.content}\n\n${prompt.append}` : prompt.append
 }
