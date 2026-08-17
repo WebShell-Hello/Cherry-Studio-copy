@@ -7622,7 +7622,7 @@
         "progress_hint": "Pode fechar este painel; a verificação continuará em segundo plano.",
         "progress_title": "A executar a verificação do estado",
         "retry": "Verificar novamente",
-        "select_api_key": "Selecione a chave API a ser usada:",
+        "select_api_key": "Selecione a chave API a ser usada",
         "single": "Individual",
         "skip_reason_generation_cost": "A verificação de integridade deste modelo geraria {{output}} e consumiria cota, por isso é ignorada por padrão.",
         "skip_reason_unsupported_probe": "Este tipo de modelo ainda não possui uma verificação de saúde de baixo custo, portanto é ignorado por padrão.",

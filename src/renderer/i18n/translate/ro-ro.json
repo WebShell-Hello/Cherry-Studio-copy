@@ -7622,7 +7622,7 @@
         "progress_hint": "Poți închide acest panou; verificarea continuă în fundal.",
         "progress_title": "Se execută verificarea stării",
         "retry": "Verifică din nou",
-        "select_api_key": "Selectează cheia API de utilizat:",
+        "select_api_key": "Selectează cheia API de utilizat",
         "single": "Singur",
         "skip_reason_generation_cost": "Verificarea stării de sănătate a acestui model ar genera {{output}} și ar consuma din cotă, așa că este omisă în mod implicit.",
         "skip_reason_unsupported_probe": "Acest tip de model nu are încă o verificare de sănătate cu cost redus, așa că este omis în mod implicit.",

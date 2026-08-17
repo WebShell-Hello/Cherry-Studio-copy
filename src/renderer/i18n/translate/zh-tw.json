@@ -7622,7 +7622,7 @@
         "progress_hint": "檢查期間請檢視下方清單；完成後，上方會顯示簡短摘要。",
         "progress_title": "正在進行模型健康檢查",
         "retry": "重新檢查",
-        "select_api_key": "選擇要使用的 API 金鑰：",
+        "select_api_key": "選擇要使用的 API 金鑰",
         "single": "單一模型",
         "skip_reason_generation_cost": "此模型的健康檢查會實際產生{{output}}並消耗額度，因此預設略過。",
         "skip_reason_unsupported_probe": "此類模型目前沒有低成本的健康檢查方式，因此預設略過。",
