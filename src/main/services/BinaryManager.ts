@@ -12,6 +12,15 @@ import { isWin } from '@main/core/platform'
 import { regionService } from '@main/services/RegionService'
 import { getBinaryIsolatedHomeEnv, getBinaryShimsDir, mergeBinaryExecutionEnv } from '@main/utils/binaryEnv'
 import { getBinaryName } from '@main/utils/binaryResolver'
+import { bundledArtifactPlatformKey, readBundledArtifactManifest } from '@main/utils/bundledArtifactManifest'
+import {
+  cleanupOtherArtifactVersions,
+  isBundledFileReady,
+  isBundledTreeReady,
+  materializeBundledFile,
+  materializeBundledTree,
+  withBundledArtifactLock
+} from '@main/utils/bundledArtifacts'
 import { findCommandInShellEnv, findExecutable, findMiseExecutable } from '@main/utils/commandResolver'
 import { getRawShellEnv, refreshShellEnv } from '@main/utils/shellEnv'
 import type { CustomToolDefinition } from '@shared/data/preference/preferenceTypes'
@@ -141,29 +150,18 @@ function isPathWithin(root: string, candidate: string): boolean {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
 }
 
-// Single source of truth for tools shipped inside the app and extracted at
-// boot. `internal` marks infrastructure (mise) excluded from the UI probe.
-// Binary names are base names; .exe is appended on Windows at use sites.
-// NOTE: the build-time list in scripts/download-binaries.js is intentionally
-// separate — it additionally carries per-platform download URLs and checksums.
-const BUNDLED_TOOLS: Array<{
-  name: string
-  binaries: string[]
-  windowsBinaries?: string[]
-  versionFile: string
-  internal?: boolean
-}> = [
-  {
-    name: 'mise',
-    binaries: ['mise'],
-    windowsBinaries: ['mise-shim'],
-    versionFile: '.mise-version',
-    internal: true
-  },
-  { name: 'bun', binaries: ['bun'], versionFile: '.bun-version' },
-  { name: 'uv', binaries: ['uv', 'uvx'], versionFile: '.uv-version' },
-  { name: 'rg', binaries: ['rg'], versionFile: '.rg-version' }
-]
+// Runtime ownership only. The bundled checksum manifest is authoritative for each
+// artifact's executable set; `internal` keeps infrastructure out of UI probes.
+const BUNDLED_TOOLS = [{ name: 'mise', internal: true }, { name: 'bun' }, { name: 'uv' }, { name: 'rg' }] as const
+
+function bundledVersionFile(name: string): string {
+  return `.${name}-version`
+}
+
+function bundledExecutableName(output: string): string {
+  const basename = path.basename(output)
+  return isWin && basename.toLowerCase().endsWith('.exe') ? basename.slice(0, -'.exe'.length) : basename
+}
 
 export type ManagedCliStatus = 'ready' | 'not_installed' | 'installing' | 'removing' | 'failed' | 'unknown'
 
@@ -242,10 +240,12 @@ export class BinaryManager extends BaseService {
   private hasReachedAllReady = false
   private isShuttingDown = false
   private normalizationPromise: Promise<void> | null = null
+  private bundledGitPromise: Promise<string> | null = null
 
   protected async onInit() {
     this.isShuttingDown = false
     this.normalizationPromise = null
+    this.bundledGitPromise = null
     // Prime the process-wide login-shell snapshot for system tool discovery, CLIs, MCP, and agent
     // runtimes. Do not await it: consumers share shellEnv's memoized in-flight capture.
     void getRawShellEnv()
@@ -262,6 +262,11 @@ export class BinaryManager extends BaseService {
     // bootstrapped (always true by the time any restart runs).
     if (this.hasReachedAllReady) this.registerPreferenceInvalidation()
     await this.extractBundledBinaries()
+    if (isWin) {
+      await this.ensureBundledGit().catch((error) => {
+        logger.error('Failed to extract bundled MinGit', error as Error)
+      })
+    }
     this.miseBin = await this.findMiseBin()
     if (!this.miseBin) {
       logger.warn('mise binary not found, binary management disabled')
@@ -295,6 +300,7 @@ export class BinaryManager extends BaseService {
     this.isShuttingDown = true
     if (this.normalizationPromise) await this.normalizationPromise
     this.normalizationPromise = null
+    this.bundledGitPromise = null
   }
 
   /**
@@ -330,12 +336,19 @@ export class BinaryManager extends BaseService {
   private probeBundled(): Record<string, string | null> {
     const binDir = application.getPath('cherry.bin')
     const result: Record<string, string | null> = {}
-    // Skip mise (internal infrastructure). Record every shipped executable so
-    // aliases such as uvx resolve through the same bundled boundary as uv.
-    for (const tool of BUNDLED_TOOLS.filter((t) => !t.internal)) {
-      const version = this.readVersionMarker(path.join(binDir, tool.versionFile))
-      for (const binary of tool.binaries) {
-        if (fs.existsSync(path.join(binDir, getBinaryName(binary)))) result[binary] = version
+    let manifest
+    try {
+      manifest = readBundledArtifactManifest()
+    } catch {
+      return result
+    }
+    for (const tool of BUNDLED_TOOLS) {
+      if ('internal' in tool && tool.internal) continue
+      const artifact = manifest.artifacts[tool.name]
+      if (!artifact || artifact.kind !== 'files') continue
+      const version = this.readVersionMarker(path.join(binDir, bundledVersionFile(tool.name)))
+      for (const file of artifact.files) {
+        if (fs.existsSync(path.join(binDir, file.output))) result[bundledExecutableName(file.output)] = version
       }
     }
     return result
@@ -584,7 +597,8 @@ export class BinaryManager extends BaseService {
    */
   public async getToolInventory(): Promise<readonly ManagedCliInventoryEntry[]> {
     const customDefinitions = this.getCustomDefinitions().filter((definition) => !FIXED_CATALOG.has(definition.name))
-    const bundledNames = new Set(BUNDLED_TOOLS.filter((tool) => !tool.internal).flatMap((tool) => tool.binaries))
+    const bundled = this.probeBundled()
+    const bundledNames = new Set(Object.keys(bundled))
     const definitions = new Map<string, CustomToolDefinition | FixedToolDefinition>([
       ...FIXED_CATALOG,
       ...customDefinitions.map((definition) => [definition.name, definition] as const)
@@ -623,7 +637,6 @@ export class BinaryManager extends BaseService {
       // A fresh profile has no shims directory until its first managed install.
     }
 
-    const bundled = this.probeBundled()
     const installedFor = (tool: string): MiseInstallEntry[] | undefined => {
       const normalized = normalizeToolIdentity(tool)
       const runtimeName = isRuntimeDependency(tool) ? normalized.split('@')[0] : undefined
@@ -666,58 +679,81 @@ export class BinaryManager extends BaseService {
   }
 
   private async extractBundledBinaries(): Promise<void> {
-    const platformKey = `${process.platform}-${process.arch}`
-    const bundledDir = path.join(application.getPath('app.root.resources.binaries'), platformKey)
     const binDir = application.getPath('cherry.bin')
     await fsp.mkdir(binDir, { recursive: true })
+    let manifest
+    try {
+      manifest = readBundledArtifactManifest()
+    } catch (error) {
+      logger.error('Failed to load bundled artifact manifest', error as Error)
+      return
+    }
 
     for (const tool of BUNDLED_TOOLS) {
       try {
-        const binaries = [...tool.binaries, ...(isWin ? (tool.windowsBinaries ?? []) : [])].map((bin) =>
-          getBinaryName(bin)
-        )
-        const versionPath = path.join(bundledDir, tool.versionFile)
-        const bundledVersion = this.readVersionMarker(versionPath)
-        if (!bundledVersion) {
-          logger.error(`Expected bundled ${tool.name} version marker missing`, new Error(`Missing ${versionPath}`))
-          continue
-        }
-
-        const missingBundled = binaries.filter((bin) => !fs.existsSync(path.join(bundledDir, bin)))
-        if (missingBundled.length > 0) {
-          logger.error(
-            `Expected bundled ${tool.name} binaries missing`,
-            new Error(`Missing ${missingBundled.join(', ')} in ${bundledDir}`)
-          )
-          continue
-        }
+        const artifact = manifest.artifacts[tool.name]
+        if (!artifact || artifact.kind !== 'files') throw new Error(`Missing bundled ${tool.name} files artifact`)
 
         // Re-extract when any expected destination binary is missing, even if
         // the first one is present and the version marker matches — guards
         // against partial deletions / AV quarantine of secondary binaries
         // (e.g. uvx alongside uv).
-        const installedVersion = this.readVersionMarker(path.join(binDir, tool.versionFile))
-        const allDestsPresent = binaries.every((b) => fs.existsSync(path.join(binDir, b)))
-        if (allDestsPresent && bundledVersion === installedVersion) continue
-
-        // Copy each binary via dest.tmp + rename so an EBUSY on Windows
-        // (binary in use) doesn't leave a half-written file at `dest`.
-        for (const bin of binaries) {
-          const src = path.join(bundledDir, bin)
-          const dest = path.join(binDir, bin)
-          const tmp = `${dest}.tmp-${process.pid}`
-          await fsp.copyFile(src, tmp)
-          if (!isWin) await fsp.chmod(tmp, 0o755)
-          await fsp.rename(tmp, dest)
+        const versionFile = path.join(binDir, bundledVersionFile(tool.name))
+        const installedVersion = this.readVersionMarker(versionFile)
+        const versionChanged = installedVersion !== artifact.version
+        let changed = versionChanged
+        for (const file of artifact.files) {
+          const destination = path.join(binDir, file.output)
+          await withBundledArtifactLock(destination, async () => {
+            if (!versionChanged && (await isBundledFileReady(file, destination))) return
+            await materializeBundledFile(manifest, file, destination)
+            changed = true
+          })
         }
-        await fsp.writeFile(path.join(binDir, tool.versionFile), bundledVersion)
-        logger.info(`Extracted bundled ${tool.name}`, { binDir, version: bundledVersion })
+        if (changed) {
+          await fsp.writeFile(versionFile, artifact.version)
+          logger.info(`Extracted bundled ${tool.name}`, { binDir, version: artifact.version })
+        }
       } catch (err) {
         // Single-tool failure must not abort init — without this, an EBUSY
         // on (e.g.) bun would prevent mise/uv/rg from being extracted at all.
         logger.error(`Failed to extract bundled ${tool.name}`, err as Error)
       }
     }
+  }
+
+  public async ensureBundledGit(): Promise<string | null> {
+    if (!isWin) return null
+    if (this.bundledGitPromise) return this.bundledGitPromise
+
+    const task = this.materializeBundledGit()
+    this.bundledGitPromise = task
+    try {
+      return await task
+    } catch (error) {
+      if (this.bundledGitPromise === task) this.bundledGitPromise = null
+      throw error
+    }
+  }
+
+  private async materializeBundledGit(): Promise<string> {
+    const manifest = readBundledArtifactManifest()
+    const artifact = manifest.artifacts.mingit
+    if (!artifact || artifact.kind !== 'tree') {
+      throw new Error(`Bundled MinGit payload missing for ${bundledArtifactPlatformKey()}`)
+    }
+    const entrypoint = artifact.entrypoints.find((candidate) => candidate.replaceAll('\\', '/').endsWith('/git.exe'))
+    if (!entrypoint) throw new Error('Bundled MinGit payload has no git.exe entrypoint')
+
+    const root = application.getPath('feature.binary.mingit')
+    const destination = path.join(root, artifact.version, bundledArtifactPlatformKey(manifest.platform, manifest.arch))
+    await withBundledArtifactLock(destination, async () => {
+      if (await isBundledTreeReady(artifact, destination)) return
+      await materializeBundledTree(manifest, artifact, destination)
+      logger.info('Extracted bundled MinGit', { destination, version: artifact.version })
+    })
+    await cleanupOtherArtifactVersions(root, artifact.version)
+    return path.join(destination, entrypoint)
   }
 
   private readVersionMarker(filePath: string): string | null {

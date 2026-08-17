@@ -10,7 +10,6 @@
 
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 
 import type {
@@ -61,9 +60,8 @@ import { wrapSteerReminder } from '@main/ai/steerReminder'
 import { createClaudeAgentToolPolicySnapshot } from '@main/ai/tools/adapters/claudeCode/agentTools'
 import { type ClaudeToolContext, resolveDisallowedTools } from '@main/ai/tools/adapters/claudeCode/toolConditions'
 import { resolveKnowledgeBaseScope } from '@main/ai/utils/knowledgeScope'
-import { isLinux, isMac, isWin } from '@main/core/platform'
+import { isMac, isWin } from '@main/core/platform'
 import { getProxyEnvironment } from '@main/services/proxy/proxyEnv'
-import { toAsarUnpackedPath } from '@main/utils/asar'
 import { getBinaryPath } from '@main/utils/binaryResolver'
 import { autoDiscoverGitBash } from '@main/utils/commandResolver'
 import { isPathInside } from '@main/utils/file'
@@ -104,6 +102,7 @@ import {
   isLarkFormSubmissionCommand,
   isPermanentDeletionToolName
 } from './assistantCommandSafety'
+import { claudeCodeBinaryService } from './ClaudeCodeBinaryService'
 import { decisionToPermissionResult } from './ToolApprovalRegistry'
 import type { ClaudeCodeSettings, McpToolDisplayMetadata, SteerHolder, ToolApprovalEmitterHolder } from './types'
 
@@ -138,7 +137,6 @@ const DEFAULT_REQUESTED_OUTPUT_TOKENS = 32_000
  * agents on small windows start compacting too eagerly to make progress.
  */
 const AUTO_COMPACT_TRIGGER_PCT = 80
-const require_ = createRequire(import.meta.url)
 
 // Providers bill `input + max_tokens` against the context limit, so history can only occupy
 // `contextWindow - requestedOutput`; the floor over-promises models whose real budget is smaller.
@@ -583,11 +581,12 @@ export async function buildClaudeCodeSessionSettings(
   if (env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE === undefined) {
     env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(AUTO_COMPACT_TRIGGER_PCT)
   }
+  const pathToClaudeCodeExecutable = await claudeCodeBinaryService.ensureExecutable()
   const settings: ClaudeCodeSettings = {
     cwd,
     additionalDirectories: [agentDataPath],
     env,
-    pathToClaudeCodeExecutable: resolveClaudeExecutablePath(),
+    pathToClaudeCodeExecutable,
     systemPrompt,
     // Support loads only Cherry-owned plugin configuration. AGENTS.md context is injected above
     // by AgentsMdLoader, so disabling filesystem settings does not remove workspace instructions.
@@ -626,29 +625,6 @@ export async function buildClaudeCodeSessionSettings(
 }
 
 // ── Subsection builders ─────────────────────────────────────────────
-
-export function resolveClaudeExecutablePath(): string {
-  const sdkRequire = createRequire(require_.resolve('@anthropic-ai/claude-agent-sdk'))
-  const extension = isWin ? '.exe' : ''
-  const nativePackages = isLinux
-    ? [
-        `@anthropic-ai/claude-agent-sdk-linux-${process.arch}-musl`,
-        `@anthropic-ai/claude-agent-sdk-linux-${process.arch}`
-      ]
-    : [`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}`]
-
-  for (const packageName of nativePackages) {
-    try {
-      return toAsarUnpackedPath(sdkRequire.resolve(`${packageName}/claude${extension}`))
-    } catch {
-      // Optional native packages are platform-specific; try the next candidate.
-    }
-  }
-
-  throw new Error(
-    `Claude Code native binary not found for ${process.platform}-${process.arch}. Reinstall @anthropic-ai/claude-agent-sdk with optional dependencies.`
-  )
-}
 
 export { AgentSessionWorkspaceError, isAgentSessionWorkspaceError }
 export const prepareClaudeCodeWorkspaceDirectory = prepareAgentSessionWorkspaceDirectory
@@ -707,8 +683,13 @@ export async function getClaudeCodeLoginShellEnvironment(
 
 async function buildEnvironment(provider: Provider, agent: AgentEntity): Promise<Record<string, string | undefined>> {
   const proxyEnvironment = getProxyEnvironment(process.env)
-  const loginShellEnv = await getClaudeCodeLoginShellEnvironment(proxyEnvironment)
-  const customGitBashPath = isWin ? autoDiscoverGitBash() : null
+  let loginShellEnv = await getClaudeCodeLoginShellEnvironment(proxyEnvironment)
+  let customGitBashPath = isWin ? autoDiscoverGitBash(loginShellEnv, false) : null
+  if (isWin && !customGitBashPath) {
+    await application.get('BinaryManager').ensureBundledGit()
+    loginShellEnv = await getClaudeCodeLoginShellEnvironment(proxyEnvironment)
+    customGitBashPath = autoDiscoverGitBash(loginShellEnv)
+  }
   const bunPath = await getBinaryPath('bun')
 
   // API key and base URL are injected by the agent-session runtime query builder.

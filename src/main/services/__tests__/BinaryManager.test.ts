@@ -1,12 +1,35 @@
+import path from 'node:path'
+
 import type * as LifecycleModule from '@main/core/lifecycle'
 import { getPhase } from '@main/core/lifecycle/decorators'
 import { Phase } from '@main/core/lifecycle/types'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { manifestRef, mockExecFileAsync, mockFs, mockFsp, mockPreferenceService, platformMock } = vi.hoisted(() => ({
+const {
+  bundledManifestRef,
+  manifestRef,
+  mockCleanupOtherArtifactVersions,
+  mockExecFileAsync,
+  mockFs,
+  mockFsp,
+  mockIsBundledFileReady,
+  mockIsBundledTreeReady,
+  mockMaterializeBundledFile,
+  mockMaterializeBundledTree,
+  mockPreferenceService,
+  mockWithBundledArtifactLock,
+  platformMock
+} = vi.hoisted(() => ({
+  bundledManifestRef: { value: {} },
   manifestRef: { value: [] as Array<{ name: string; tool: string; requestedVersion?: string }> },
   platformMock: { isWin: false },
+  mockCleanupOtherArtifactVersions: vi.fn(async () => undefined),
   mockExecFileAsync: vi.fn(),
+  mockIsBundledFileReady: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => true),
+  mockIsBundledTreeReady: vi.fn(async () => true),
+  mockMaterializeBundledFile: vi.fn<(...args: any[]) => Promise<void>>(async () => undefined),
+  mockMaterializeBundledTree: vi.fn<(...args: any[]) => Promise<void>>(async () => undefined),
+  mockWithBundledArtifactLock: vi.fn(async (_destination: string, task: () => Promise<unknown>) => task()),
   mockFs: {
     existsSync: vi.fn(() => false),
     readFileSync: vi.fn(),
@@ -49,6 +72,20 @@ vi.mock('@main/core/platform', () => ({
   get isWin() {
     return platformMock.isWin
   }
+}))
+
+vi.mock('@main/utils/bundledArtifactManifest', () => ({
+  bundledArtifactPlatformKey: (platform = process.platform, arch = process.arch) => `${platform}-${arch}`,
+  readBundledArtifactManifest: vi.fn(() => bundledManifestRef.value)
+}))
+
+vi.mock('@main/utils/bundledArtifacts', () => ({
+  cleanupOtherArtifactVersions: mockCleanupOtherArtifactVersions,
+  isBundledFileReady: mockIsBundledFileReady,
+  isBundledTreeReady: mockIsBundledTreeReady,
+  materializeBundledFile: mockMaterializeBundledFile,
+  materializeBundledTree: mockMaterializeBundledTree,
+  withBundledArtifactLock: mockWithBundledArtifactLock
 }))
 
 vi.mock('@main/core/lifecycle', async (importOriginal) => {
@@ -111,6 +148,14 @@ const { getRawShellEnv, refreshShellEnv } = await import('@main/utils/shellEnv')
 const { MockMainCacheServiceUtils } = await import('@test-mocks/main/CacheService')
 const { getBinaryExecutionEnv, getBinaryIsolatedHomeEnv } = await import('@main/utils/binaryEnv')
 
+const mockApplicationPath = (key: string, ...segments: string[]) => path.join('/mock', key, ...segments)
+
+beforeEach(() => {
+  vi.mocked(application.getPath).mockImplementation((key, filename) =>
+    mockApplicationPath(key, ...(filename === undefined ? [] : [filename]))
+  )
+})
+
 const DEFAULT_INSTALL_PREFERENCES = {
   githubMirror: '',
   githubToken: '',
@@ -127,6 +172,32 @@ const mockInstallPreferences = (values = DEFAULT_INSTALL_PREFERENCES) => {
   })
 }
 
+const makeBundledFile = (output: string) => ({
+  output,
+  archive: `${output}.zst`,
+  archiveSha256: 'a'.repeat(64),
+  sha256: 'b'.repeat(64),
+  size: 100,
+  mode: 0o755
+})
+
+const makeFilesArtifact = (version: string, outputs: string[]) => ({
+  kind: 'files' as const,
+  version,
+  files: outputs.map(makeBundledFile)
+})
+
+const makeTreeArtifact = () => ({
+  kind: 'tree' as const,
+  version: '2.54.0',
+  archive: 'mingit.tar.zst',
+  archiveSha256: 'a'.repeat(64),
+  sha256: 'b'.repeat(64),
+  size: 100,
+  entrypoints: ['git/cmd/git.exe'],
+  files: [{ path: 'git/cmd/git.exe', sha256: 'c'.repeat(64), size: 50, mode: 0o755 }]
+})
+
 describe('binary execution env split', () => {
   // The shared execution env runs the launched CLIs (claude/codex/gemini/qwen)
   // and the OpenClaw gateway — it MUST keep the user's real HOME so they find
@@ -138,13 +209,13 @@ describe('binary execution env split', () => {
     expect(env['XDG_CACHE_HOME']).toBeUndefined()
     expect(env['XDG_STATE_HOME']).toBeUndefined()
     // Shims still resolve against Cherry's isolated mise data dir.
-    expect(env['MISE_DATA_DIR']).toBe('/mock/feature.binary.data')
+    expect(env['MISE_DATA_DIR']).toBe(mockApplicationPath('feature.binary.data'))
   })
 
   it('getBinaryIsolatedHomeEnv relocates HOME/XDG into the data dir', () => {
     const env = getBinaryIsolatedHomeEnv()
-    expect(env['HOME']).toBe('/mock/feature.binary.data/home')
-    expect(env['XDG_CONFIG_HOME']).toBe('/mock/feature.binary.data/xdg/config')
+    expect(env['HOME']).toBe(mockApplicationPath('feature.binary.data', 'home'))
+    expect(env['XDG_CONFIG_HOME']).toBe(mockApplicationPath('feature.binary.data', 'xdg', 'config'))
   })
 })
 
@@ -156,6 +227,12 @@ describe('BinaryManager', () => {
     platformMock.isWin = false
     mockFs.existsSync.mockReset().mockReturnValue(false)
     mockFs.readFileSync.mockReset()
+    mockIsBundledFileReady.mockReset().mockResolvedValue(true)
+    mockIsBundledTreeReady.mockReset().mockResolvedValue(true)
+    mockMaterializeBundledFile.mockReset().mockResolvedValue(undefined)
+    mockMaterializeBundledTree.mockReset().mockResolvedValue(undefined)
+    mockWithBundledArtifactLock.mockClear()
+    mockCleanupOtherArtifactVersions.mockReset().mockResolvedValue(undefined)
     mockFsp.readdir.mockReset().mockResolvedValue([])
     mockFsp.access.mockReset().mockResolvedValue(undefined)
     mockFsp.realpath.mockReset().mockImplementation(async (candidate: string) => candidate)
@@ -165,6 +242,17 @@ describe('BinaryManager', () => {
     vi.mocked(getRawShellEnv).mockReset().mockResolvedValue({ PATH: '/usr/local/bin:/usr/bin' })
     vi.mocked(refreshShellEnv).mockReset().mockResolvedValue({ PATH: '/usr/local/bin:/usr/bin' })
     manifestRef.value = []
+    bundledManifestRef.value = {
+      schemaVersion: 1,
+      platform: process.platform,
+      arch: process.arch,
+      artifacts: {
+        mise: makeFilesArtifact('2025.1.0', ['mise']),
+        bun: makeFilesArtifact('1.0.0', ['bun']),
+        uv: makeFilesArtifact('1.0.0', ['uv', 'uvx']),
+        rg: makeFilesArtifact('1.0.0', ['rg'])
+      }
+    }
     mockInstallPreferences()
     mockPreferenceService.set.mockImplementation(async (key: string, value: typeof manifestRef.value) => {
       if (key === 'feature.binary.tools') manifestRef.value = value
@@ -440,13 +528,13 @@ describe('BinaryManager', () => {
       })
       ;(mockFs.existsSync as any).mockImplementation((candidate: string) =>
         [
-          '/mock/feature.binary.data/shims/myfd',
-          '/mock/feature.binary.data/shims/node',
-          '/mock/cherry.bin/bun'
+          mockApplicationPath('feature.binary.data', 'shims', 'myfd'),
+          mockApplicationPath('feature.binary.data', 'shims', 'node'),
+          mockApplicationPath('cherry.bin', 'bun')
         ].includes(candidate)
       )
       mockFs.readFileSync.mockImplementation((candidate: string) =>
-        candidate === '/mock/cherry.bin/.bun-version'
+        candidate === mockApplicationPath('cherry.bin', '.bun-version')
           ? '1.2.3'
           : (() => {
               throw new Error('ENOENT')
@@ -466,7 +554,7 @@ describe('BinaryManager', () => {
       await expect(service.getToolSnapshots(['bun', 'missing'])).resolves.toEqual({
         bun: {
           name: 'bun',
-          availability: { source: 'bundled', path: '/mock/cherry.bin/bun', version: '1.2.3' },
+          availability: { source: 'bundled', path: mockApplicationPath('cherry.bin', 'bun'), version: '1.2.3' },
           application: { status: 'absent' }
         },
         missing: {
@@ -479,7 +567,7 @@ describe('BinaryManager', () => {
           definition: { name: 'myfd', tool: 'github:sharkdp/fd', requestedVersion: '10.0.0' },
           availability: {
             source: 'mise',
-            path: '/mock/feature.binary.data/shims/myfd',
+            path: mockApplicationPath('feature.binary.data', 'shims', 'myfd'),
             version: '10.0.0'
           },
           application: { status: 'applied', version: '10.0.0' }
@@ -488,7 +576,7 @@ describe('BinaryManager', () => {
           name: 'node',
           availability: {
             source: 'mise',
-            path: '/mock/feature.binary.data/shims/node',
+            path: mockApplicationPath('feature.binary.data', 'shims', 'node'),
             version: '22.0.0'
           },
           application: { status: 'applied', version: '22.0.0' }
@@ -524,12 +612,19 @@ describe('BinaryManager', () => {
 
       expect(snapshots.fd).toEqual({
         name: 'fd',
-        availability: { source: 'mise', path: '/mock/feature.binary.data/shims/fd', version: '10.0.0' },
+        availability: {
+          source: 'mise',
+          path: mockApplicationPath('feature.binary.data', 'shims', 'fd'),
+          version: '10.0.0'
+        },
         application: { status: 'applied', version: '10.0.0' }
       })
       expect(mockExecFileAsync).toHaveBeenCalledTimes(2)
       expect(mockExecFileAsync).toHaveBeenCalledWith('/mock/mise', ['which', 'fd'], expect.any(Object))
-      expect(mockFsp.access).toHaveBeenCalledWith('/mock/feature.binary.data/shims/fd', mockFs.constants.X_OK)
+      expect(mockFsp.access).toHaveBeenCalledWith(
+        mockApplicationPath('feature.binary.data', 'shims', 'fd'),
+        mockFs.constants.X_OK
+      )
     })
 
     it('stays applied when the active entry exposes an install_path the shim resolves within', async () => {
@@ -554,7 +649,11 @@ describe('BinaryManager', () => {
 
       expect(snapshots.fd).toEqual({
         name: 'fd',
-        availability: { source: 'mise', path: '/mock/feature.binary.data/shims/fd', version: '10.0.0' },
+        availability: {
+          source: 'mise',
+          path: mockApplicationPath('feature.binary.data', 'shims', 'fd'),
+          version: '10.0.0'
+        },
         application: { status: 'applied', version: '10.0.0' }
       })
     })
@@ -593,7 +692,7 @@ describe('BinaryManager', () => {
         name: 'lark-cli',
         availability: {
           source: 'mise',
-          path: '/mock/feature.binary.data/shims/lark-cli',
+          path: mockApplicationPath('feature.binary.data', 'shims', 'lark-cli'),
           version: '1.0.77'
         },
         application: { status: 'applied', version: '1.0.77' }
@@ -642,7 +741,11 @@ describe('BinaryManager', () => {
 
       expect(snapshots.uv).toEqual({
         name: 'uv',
-        availability: { source: 'mise', path: '/mock/feature.binary.data/shims/uv', version: '0.9.0' },
+        availability: {
+          source: 'mise',
+          path: mockApplicationPath('feature.binary.data', 'shims', 'uv'),
+          version: '0.9.0'
+        },
         application: { status: 'applied', version: '0.9.0' }
       })
     })
@@ -711,9 +814,11 @@ describe('BinaryManager', () => {
       MockMainCacheServiceUtils.setCacheValue('feature.binary.install_states', {
         bun: { status: 'failed', action: 'install', error: 'offline' }
       })
-      ;(mockFs.existsSync as any).mockImplementation((candidate: string) => candidate === '/mock/cherry.bin/bun')
+      ;(mockFs.existsSync as any).mockImplementation(
+        (candidate: string) => candidate === mockApplicationPath('cherry.bin', 'bun')
+      )
       mockFs.readFileSync.mockImplementation((candidate: string) =>
-        candidate === '/mock/cherry.bin/.bun-version'
+        candidate === mockApplicationPath('cherry.bin', '.bun-version')
           ? '1.2.3'
           : (() => {
               throw new Error('ENOENT')
@@ -737,9 +842,11 @@ describe('BinaryManager', () => {
         { name: 'fd', tool: 'fd' },
         { name: 'gone', tool: 'gone' }
       ]
-      ;(mockFs.existsSync as any).mockImplementation((candidate: string) => candidate === '/mock/cherry.bin/bun')
+      ;(mockFs.existsSync as any).mockImplementation(
+        (candidate: string) => candidate === mockApplicationPath('cherry.bin', 'bun')
+      )
       mockFs.readFileSync.mockImplementation((candidate: string) =>
-        candidate === '/mock/cherry.bin/.bun-version'
+        candidate === mockApplicationPath('cherry.bin', '.bun-version')
           ? '1.2.3'
           : (() => {
               throw new Error('ENOENT')
@@ -761,7 +868,11 @@ describe('BinaryManager', () => {
       const snapshots = await service.getToolSnapshots(['bun', 'fd'])
       expect(snapshots.bun?.definition).toBeUndefined()
       expect(snapshots.fd?.definition).toBeUndefined()
-      expect(snapshots.bun?.availability).toEqual({ source: 'bundled', path: '/mock/cherry.bin/bun', version: '1.2.3' })
+      expect(snapshots.bun?.availability).toEqual({
+        source: 'bundled',
+        path: mockApplicationPath('cherry.bin', 'bun'),
+        version: '1.2.3'
+      })
       expect(snapshots.fd?.availability).toEqual({ source: 'system', path: '/usr/local/bin/fd' })
       expect(snapshots.gone?.availability).toEqual({ source: 'none' })
     })
@@ -808,7 +919,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') {
@@ -832,7 +943,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') {
@@ -844,7 +955,11 @@ describe('BinaryManager', () => {
 
         await expect(service.getToolSnapshots(['fd'])).resolves.toMatchObject({
           fd: {
-            availability: { source: 'mise', path: '/mock/feature.binary.data/shims/fd', version: '10.0.0' },
+            availability: {
+              source: 'mise',
+              path: mockApplicationPath('feature.binary.data', 'shims', 'fd'),
+              version: '10.0.0'
+            },
             application: { status: 'broken', version: '10.0.0' }
           }
         })
@@ -873,7 +988,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') return { stdout: '{}', stderr: '' }
@@ -887,7 +1002,7 @@ describe('BinaryManager', () => {
         // elsewhere: runnable (availability=mise, no trusted version) yet not applied.
         expect(snapshots.fd).toEqual({
           name: 'fd',
-          availability: { source: 'mise', path: '/mock/feature.binary.data/shims/fd' },
+          availability: { source: 'mise', path: mockApplicationPath('feature.binary.data', 'shims', 'fd') },
           application: { status: 'conflict' }
         })
       })
@@ -897,7 +1012,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') return { stdout: '{}', stderr: '' }
@@ -920,7 +1035,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') return { stdout: '{}', stderr: '' }
@@ -945,9 +1060,11 @@ describe('BinaryManager', () => {
       it('reports unknown/backend_unavailable for every name and never runs mise when mise is missing', async () => {
         const service = new BinaryManager()
         // miseBin stays null.
-        ;(mockFs.existsSync as any).mockImplementation((candidate: string) => candidate === '/mock/cherry.bin/bun')
+        ;(mockFs.existsSync as any).mockImplementation(
+          (candidate: string) => candidate === mockApplicationPath('cherry.bin', 'bun')
+        )
         mockFs.readFileSync.mockImplementation((candidate: string) =>
-          candidate === '/mock/cherry.bin/.bun-version'
+          candidate === mockApplicationPath('cherry.bin', '.bun-version')
             ? '1.2.3'
             : (() => {
                 throw new Error('ENOENT')
@@ -961,7 +1078,7 @@ describe('BinaryManager', () => {
         // Bundled/system availability is still resolved independently of the fact.
         expect(snapshots.bun).toEqual({
           name: 'bun',
-          availability: { source: 'bundled', path: '/mock/cherry.bin/bun', version: '1.2.3' },
+          availability: { source: 'bundled', path: mockApplicationPath('cherry.bin', 'bun'), version: '1.2.3' },
           application: { status: 'unknown', reason: 'backend_unavailable' }
         })
         expect(snapshots.fd).toEqual({
@@ -975,9 +1092,11 @@ describe('BinaryManager', () => {
         const service = new BinaryManager()
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
-        ;(mockFs.existsSync as any).mockImplementation((candidate: string) => candidate === '/mock/cherry.bin/bun')
+        ;(mockFs.existsSync as any).mockImplementation(
+          (candidate: string) => candidate === mockApplicationPath('cherry.bin', 'bun')
+        )
         mockFs.readFileSync.mockImplementation((candidate: string) =>
-          candidate === '/mock/cherry.bin/.bun-version'
+          candidate === mockApplicationPath('cherry.bin', '.bun-version')
             ? '1.2.3'
             : (() => {
                 throw new Error('ENOENT')
@@ -992,7 +1111,7 @@ describe('BinaryManager', () => {
 
         expect(snapshots.bun).toEqual({
           name: 'bun',
-          availability: { source: 'bundled', path: '/mock/cherry.bin/bun', version: '1.2.3' },
+          availability: { source: 'bundled', path: mockApplicationPath('cherry.bin', 'bun'), version: '1.2.3' },
           application: { status: 'unknown', reason: 'query_failed' }
         })
         expect(snapshots.fd).toEqual({
@@ -1007,7 +1126,7 @@ describe('BinaryManager', () => {
         ;(service as any).miseBin = '/mock/mise'
         ;(service as any).isolatedEnv = {}
         ;(mockFs.existsSync as any).mockImplementation(
-          (candidate: string) => candidate === '/mock/feature.binary.data/shims/fd'
+          (candidate: string) => candidate === mockApplicationPath('feature.binary.data', 'shims', 'fd')
         )
         mockExecFileAsync.mockImplementation(async (_bin: string, args: string[]) => {
           if (args[0] === 'ls') throw new Error('mise ls boom')
@@ -1019,7 +1138,7 @@ describe('BinaryManager', () => {
 
         expect(snapshots.fd).toEqual({
           name: 'fd',
-          availability: { source: 'mise', path: '/mock/feature.binary.data/shims/fd' },
+          availability: { source: 'mise', path: mockApplicationPath('feature.binary.data', 'shims', 'fd') },
           application: { status: 'unknown', reason: 'query_failed' }
         })
       })
@@ -1057,7 +1176,7 @@ describe('BinaryManager', () => {
         expect(snapshots.fd.application).toEqual({ status: 'applied', version: 'nightly-2026' })
         expect(snapshots.fd.availability).toEqual({
           source: 'mise',
-          path: '/mock/feature.binary.data/shims/fd',
+          path: mockApplicationPath('feature.binary.data', 'shims', 'fd'),
           version: 'nightly-2026'
         })
       })
@@ -1079,7 +1198,7 @@ describe('BinaryManager', () => {
           definition: { name: 'node', tool: 'core:node', requestedVersion: '22.0.0' },
           availability: {
             source: 'mise',
-            path: '/mock/feature.binary.data/shims/node',
+            path: mockApplicationPath('feature.binary.data', 'shims', 'node'),
             version: '22.0.0'
           },
           application: { status: 'applied', version: '22.0.0' }
@@ -1099,7 +1218,10 @@ describe('BinaryManager', () => {
         const snapshots = await service.getToolSnapshots(['fd'])
 
         expect(snapshots.fd.application).toEqual({ status: 'applied', version: '10.0.0' })
-        expect(mockFsp.access).toHaveBeenCalledWith('/mock/feature.binary.data/shims/fd.exe', mockFs.constants.F_OK)
+        expect(mockFsp.access).toHaveBeenCalledWith(
+          mockApplicationPath('feature.binary.data', 'shims', 'fd.exe'),
+          mockFs.constants.F_OK
+        )
       })
     })
   })
@@ -2404,12 +2526,17 @@ describe('BinaryManager', () => {
       // re-exec'd child mise resolves against the isolated shims.
       const original = { ...process.env }
       try {
-        process.env['PATH'] = '/usr/bin:/bin'
+        process.env['PATH'] = ['/usr/bin', '/bin'].join(path.delimiter)
         const service = new BinaryManager()
         ;(service as any).miseBin = '/mock/bin/mise'
         const env = await (service as any).buildIsolatedEnv()
 
-        expect(env['PATH'].split(':')).toEqual(['/mock/feature.binary.data/shims', '/mock/bin', '/usr/bin', '/bin'])
+        expect(env['PATH'].split(path.delimiter)).toEqual([
+          mockApplicationPath('feature.binary.data', 'shims'),
+          path.dirname('/mock/bin/mise'),
+          '/usr/bin',
+          '/bin'
+        ])
       } finally {
         process.env = original
       }
@@ -2517,10 +2644,10 @@ describe('BinaryManager', () => {
       const env = await (service as any).buildIsolatedEnv()
 
       // Install subprocess MUST be isolated from the user's real home.
-      expect(env['HOME']).toBe('/mock/feature.binary.data/home')
-      expect(env['XDG_CONFIG_HOME']).toBe('/mock/feature.binary.data/xdg/config')
-      expect(env['XDG_CACHE_HOME']).toBe('/mock/feature.binary.data/xdg/cache')
-      expect(env['XDG_STATE_HOME']).toBe('/mock/feature.binary.data/xdg/state')
+      expect(env['HOME']).toBe(mockApplicationPath('feature.binary.data', 'home'))
+      expect(env['XDG_CONFIG_HOME']).toBe(mockApplicationPath('feature.binary.data', 'xdg', 'config'))
+      expect(env['XDG_CACHE_HOME']).toBe(mockApplicationPath('feature.binary.data', 'xdg', 'cache'))
+      expect(env['XDG_STATE_HOME']).toBe(mockApplicationPath('feature.binary.data', 'xdg', 'state'))
     })
   })
 
@@ -3016,16 +3143,18 @@ describe('BinaryManager', () => {
         stderr: ''
       })
       ;(mockFsp.readdir as any).mockImplementation(async (directory: string) =>
-        directory === '/mock/feature.binary.data/shims'
+        directory === mockApplicationPath('feature.binary.data', 'shims')
           ? [
               { name: 'acme', isFile: () => true, isSymbolicLink: () => false },
               { name: 'node', isFile: () => true, isSymbolicLink: () => false }
             ]
           : []
       )
-      ;(mockFs.existsSync as any).mockImplementation((candidate: string) => candidate === '/mock/cherry.bin/bun')
+      ;(mockFs.existsSync as any).mockImplementation(
+        (candidate: string) => candidate === mockApplicationPath('cherry.bin', 'bun')
+      )
       mockFs.readFileSync.mockImplementation((candidate: string) =>
-        candidate === '/mock/cherry.bin/.bun-version'
+        candidate === mockApplicationPath('cherry.bin', '.bun-version')
           ? '1.3.0'
           : (() => {
               throw new Error('ENOENT')
@@ -3062,16 +3191,15 @@ describe('BinaryManager', () => {
   })
 
   describe('extractBundledBinaries', () => {
-    let mockFsp: Record<string, ReturnType<typeof vi.fn>>
-
-    beforeEach(async () => {
-      const fspModule = await import('node:fs/promises')
-      mockFsp = fspModule.default as unknown as Record<string, ReturnType<typeof vi.fn>>
-    })
-
     it('skips extraction when bundled version matches installed version', async () => {
       const service = new BinaryManager()
       ;(service as any).miseBin = '/mock/mise'
+      bundledManifestRef.value = {
+        schemaVersion: 1,
+        platform: process.platform,
+        arch: process.arch,
+        artifacts: { mise: makeFilesArtifact('2025.1.0', ['mise']) }
+      }
 
       mockFs.existsSync.mockReturnValue(true)
       mockFs.readFileSync.mockImplementation((p: string) => {
@@ -3081,46 +3209,72 @@ describe('BinaryManager', () => {
 
       await (service as any).extractBundledBinaries()
 
-      expect(mockFsp.copyFile).not.toHaveBeenCalled()
+      expect(mockMaterializeBundledFile).not.toHaveBeenCalled()
     })
 
-    it('copies binary when bundled version is newer than installed', async () => {
+    it('materializes a binary when the bundled version is newer than installed', async () => {
       const service = new BinaryManager()
       ;(service as any).miseBin = '/mock/mise'
+      bundledManifestRef.value = {
+        schemaVersion: 1,
+        platform: process.platform,
+        arch: process.arch,
+        artifacts: { mise: makeFilesArtifact('2025.2.0', ['mise']) }
+      }
 
       mockFs.existsSync.mockReturnValue(true)
       mockFs.readFileSync.mockImplementation((p: string) => {
-        if (p.includes('.mise-version')) {
-          return p.includes('binaries') ? '2025.2.0' : '2025.1.0'
-        }
+        if (p.includes('.mise-version')) return '2025.1.0'
         return ''
       })
 
       await (service as any).extractBundledBinaries()
 
-      expect(mockFsp.copyFile).toHaveBeenCalled()
+      expect(mockMaterializeBundledFile).toHaveBeenCalledWith(
+        bundledManifestRef.value,
+        expect.objectContaining({ output: 'mise' }),
+        mockApplicationPath('cherry.bin', 'mise')
+      )
     })
 
-    it('copies binary when no installed version exists', async () => {
+    it('materializes a binary when no installed version exists', async () => {
       const service = new BinaryManager()
       ;(service as any).miseBin = '/mock/mise'
+      bundledManifestRef.value = {
+        schemaVersion: 1,
+        platform: process.platform,
+        arch: process.arch,
+        artifacts: { mise: makeFilesArtifact('2025.1.0', ['mise']) }
+      }
 
-      mockFs.readFileSync.mockImplementation((p: string) => {
-        if (typeof p === 'string' && p.includes('binaries') && p.includes('.mise-version')) return '2025.1.0'
+      mockFs.readFileSync.mockImplementation(() => {
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      })
-      mockFs.existsSync.mockImplementation((...args: unknown[]) => {
-        const p = args[0]
-        if (typeof p === 'string' && p.includes('binaries')) return true
-        return false
       })
 
       await (service as any).extractBundledBinaries()
 
-      expect(mockFsp.copyFile).toHaveBeenCalled()
+      expect(mockMaterializeBundledFile).toHaveBeenCalledOnce()
     })
 
-    it('restores mise-shim.exe on Windows when mise.exe and its version marker already exist', async () => {
+    it('derives every runtime file from the bundled manifest instead of a second binary list', async () => {
+      const service = new BinaryManager()
+      bundledManifestRef.value = {
+        schemaVersion: 1,
+        platform: process.platform,
+        arch: process.arch,
+        artifacts: { mise: makeFilesArtifact('2025.1.0', ['mise', 'mise-helper']) }
+      }
+      mockFs.readFileSync.mockImplementation(() => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      })
+
+      await (service as any).extractBundledBinaries()
+
+      expect(mockMaterializeBundledFile).toHaveBeenCalledTimes(2)
+      expect(mockMaterializeBundledFile.mock.calls.map(([, file]) => file.output)).toEqual(['mise', 'mise-helper'])
+    })
+
+    it('repairs only mise-shim.exe on Windows when the primary binary and version marker are intact', async () => {
       platformMock.isWin = true
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
       const originalArch = Object.getOwnPropertyDescriptor(process, 'arch')!
@@ -3131,27 +3285,136 @@ describe('BinaryManager', () => {
 
       try {
         const service = new BinaryManager()
+        bundledManifestRef.value = {
+          schemaVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          artifacts: { mise: makeFilesArtifact('2026.7.14', ['mise.exe', 'mise-shim.exe']) }
+        }
 
         mockFs.readFileSync.mockImplementation((p: string) => {
           if (p.includes('.mise-version')) return '2026.7.14'
           throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
         })
-        mockFs.existsSync.mockImplementation((...args: unknown[]) => {
-          const p = String(args[0])
-          if (p.includes('app.root.resources.binaries/win32-x64/mise')) return true
-          return p.endsWith('cherry.bin/mise.exe')
+        mockIsBundledFileReady.mockImplementation(async (file: unknown) => {
+          return (file as { output: string }).output === 'mise.exe'
         })
 
         await (service as any).extractBundledBinaries()
 
-        expect(mockFsp.copyFile).toHaveBeenCalledWith(
-          expect.stringContaining('app.root.resources.binaries/win32-x64/mise.exe'),
-          expect.stringContaining('cherry.bin/mise.exe.tmp-')
+        expect(mockMaterializeBundledFile).toHaveBeenCalledOnce()
+        expect(mockMaterializeBundledFile).toHaveBeenCalledWith(
+          bundledManifestRef.value,
+          expect.objectContaining({ output: 'mise-shim.exe' }),
+          mockApplicationPath('cherry.bin', 'mise-shim.exe')
         )
-        expect(mockFsp.copyFile).toHaveBeenCalledWith(
-          expect.stringContaining('app.root.resources.binaries/win32-x64/mise-shim.exe'),
-          expect.stringContaining('cherry.bin/mise-shim.exe.tmp-')
+      } finally {
+        Object.defineProperties(process, { platform: originalPlatform, arch: originalArch })
+      }
+    })
+
+    it('installs and then prunes versioned MinGit trees on Windows', async () => {
+      platformMock.isWin = true
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+      const originalArch = Object.getOwnPropertyDescriptor(process, 'arch')!
+      Object.defineProperties(process, {
+        platform: { value: 'win32' },
+        arch: { value: 'x64' }
+      })
+      const mingit = makeTreeArtifact()
+
+      try {
+        bundledManifestRef.value = {
+          schemaVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          artifacts: { mingit }
+        }
+        mockIsBundledTreeReady.mockResolvedValue(false)
+        const service = new BinaryManager()
+
+        await service.ensureBundledGit()
+
+        expect(mockMaterializeBundledTree).toHaveBeenCalledWith(
+          bundledManifestRef.value,
+          mingit,
+          mockApplicationPath('feature.binary.mingit', '2.54.0', 'win32-x64')
         )
+        expect(mockCleanupOtherArtifactVersions).toHaveBeenCalledWith(
+          mockApplicationPath('feature.binary.mingit'),
+          '2.54.0'
+        )
+      } finally {
+        Object.defineProperties(process, { platform: originalPlatform, arch: originalArch })
+      }
+    })
+
+    it('coalesces concurrent MinGit recovery and returns the materialized entrypoint', async () => {
+      platformMock.isWin = true
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+      const originalArch = Object.getOwnPropertyDescriptor(process, 'arch')!
+      Object.defineProperties(process, {
+        platform: { value: 'win32' },
+        arch: { value: 'x64' }
+      })
+      let release: (() => void) | undefined
+
+      try {
+        bundledManifestRef.value = {
+          schemaVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          artifacts: { mingit: makeTreeArtifact() }
+        }
+        mockIsBundledTreeReady.mockResolvedValue(false)
+        mockMaterializeBundledTree.mockImplementation(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve
+            })
+        )
+        const service = new BinaryManager()
+
+        const first = service.ensureBundledGit()
+        const second = service.ensureBundledGit()
+        await vi.waitFor(() => expect(mockMaterializeBundledTree).toHaveBeenCalledOnce())
+        release?.()
+
+        await expect(Promise.all([first, second])).resolves.toEqual([
+          mockApplicationPath('feature.binary.mingit', '2.54.0', 'win32-x64', 'git', 'cmd', 'git.exe'),
+          mockApplicationPath('feature.binary.mingit', '2.54.0', 'win32-x64', 'git', 'cmd', 'git.exe')
+        ])
+        expect(mockCleanupOtherArtifactVersions).toHaveBeenCalledOnce()
+      } finally {
+        Object.defineProperties(process, { platform: originalPlatform, arch: originalArch })
+      }
+    })
+
+    it('clears a failed MinGit task so a later caller can retry in the same session', async () => {
+      platformMock.isWin = true
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
+      const originalArch = Object.getOwnPropertyDescriptor(process, 'arch')!
+      Object.defineProperties(process, {
+        platform: { value: 'win32' },
+        arch: { value: 'x64' }
+      })
+
+      try {
+        bundledManifestRef.value = {
+          schemaVersion: 1,
+          platform: 'win32',
+          arch: 'x64',
+          artifacts: { mingit: makeTreeArtifact() }
+        }
+        mockIsBundledTreeReady.mockResolvedValue(false)
+        mockMaterializeBundledTree.mockRejectedValueOnce(new Error('temporary AV lock'))
+        const service = new BinaryManager()
+
+        await expect(service.ensureBundledGit()).rejects.toThrow('temporary AV lock')
+        await expect(service.ensureBundledGit()).resolves.toContain(path.join('git', 'cmd', 'git.exe'))
+
+        expect(mockMaterializeBundledTree).toHaveBeenCalledTimes(2)
+        expect(mockCleanupOtherArtifactVersions).toHaveBeenCalledOnce()
       } finally {
         Object.defineProperties(process, { platform: originalPlatform, arch: originalArch })
       }
