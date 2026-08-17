@@ -98,6 +98,7 @@ const AgentPage = () => {
   const isActiveTab = useIsActiveTab()
   const currentTabId = useCurrentTabId()
   const routeSessionId = routeSearch.sessionId
+  const routeAgentId = routeSearch.agentId
   const isMessageOnlyView = routeSearch.view === 'message' && !!routeSessionId
   const routeActiveSessionId = isMessageOnlyView ? null : (routeSessionId ?? null)
   // Shared full-list source for session UI plus exact latest/reusable lookups.
@@ -473,7 +474,13 @@ const AgentPage = () => {
   }, [clearActiveSession, closeSurface])
 
   const createDefaultEmptySession = useCallback(
-    async ({ excludedAgentIds = [] }: { excludedAgentIds?: Iterable<string> } = {}) => {
+    async ({
+      excludedAgentIds = [],
+      preferredAgentId
+    }: {
+      excludedAgentIds?: Iterable<string>
+      preferredAgentId?: string
+    } = {}) => {
       closeSurface()
       setPendingLocateMessageId(undefined)
       // Drop any stale optimistic session while we resolve which agent to create for; the create
@@ -481,11 +488,17 @@ const AgentPage = () => {
       setPendingSession(null)
 
       const excluded = new Set(excludedAgentIds)
+      // A sidebar `?agentId=` entry with no sessions yet starts a fresh session for that
+      // exact agent, not whatever was last focused.
+      const routeAgent =
+        preferredAgentId && !excluded.has(preferredAgentId)
+          ? agents.find((agent) => agent.id === preferredAgentId)
+          : undefined
       const rememberedAgent =
         lastUsedAgentId && !excluded.has(lastUsedAgentId)
           ? agents.find((agent) => agent.id === lastUsedAgentId)
           : undefined
-      const defaultAgent = rememberedAgent ?? agents.find((agent) => !excluded.has(agent.id))
+      const defaultAgent = routeAgent ?? rememberedAgent ?? agents.find((agent) => !excluded.has(agent.id))
       if (!defaultAgent) {
         setActiveSessionId(null)
         setMissingAgentSelection(true)
@@ -710,7 +723,7 @@ const AgentPage = () => {
     }
 
     initialEmptySessionEvaluatedRef.current = true
-    void createDefaultEmptySession()
+    void createDefaultEmptySession({ preferredAgentId: routeAgentId })
   }, [
     activeSession,
     activeSessionId,
@@ -719,7 +732,8 @@ const AgentPage = () => {
     isAgentsLoading,
     isFeedbackIntent,
     isMessageOnlyView,
-    missingAgentSelection
+    missingAgentSelection,
+    routeAgentId
   ])
 
   const visibleSessionId = visibleSession?.id
