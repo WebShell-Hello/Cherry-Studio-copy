@@ -11,16 +11,11 @@ import { agentSessionMessageService } from '@data/services/AgentSessionMessageSe
 import { aiUsageRecordService } from '@data/services/AiUsageRecordService'
 import { createAiUsageCaptureContext } from '@main/ai/utils/usageCapture'
 import { setupTestDatabase } from '@test-helpers/db'
+import { MockMainDbServiceExport } from '@test-mocks/main/DbService'
 import { eq } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { notifyDataApiDataChangeMock } = vi.hoisted(() => ({
-  notifyDataApiDataChangeMock: vi.fn()
-}))
-
-vi.mock('@data/dataApiDataChange', () => ({
-  notifyDataApiDataChange: notifyDataApiDataChangeMock
-}))
+const publishedEffects = MockMainDbServiceExport.dbService.publishedEffects
 
 const SESSION_ID = 'session-1'
 const USER_MESSAGE_ID = '018f6ed6-73b8-7f40-8d0d-9bb2f8f1d001'
@@ -52,7 +47,7 @@ describe('AgentSessionMessageService', () => {
   }
 
   beforeEach(async () => {
-    notifyDataApiDataChangeMock.mockClear()
+    publishedEffects.mockClear()
     await seedSession({ id: SESSION_ID, name: 'Session', orderKey: 'a0' })
   })
 
@@ -71,6 +66,56 @@ describe('AgentSessionMessageService', () => {
 
     expect(agentSessionMessageService.hasSessionMessages(SESSION_ID)).toBe(true)
     expect(agentSessionMessageService.hasSessionMessages('session-2')).toBe(false)
+  })
+
+  it('settles only an existing pending assistant without recreating or overwriting messages', () => {
+    agentSessionMessageService.saveMessage({
+      sessionId: SESSION_ID,
+      message: { id: ASSISTANT_MESSAGE_ID, role: 'assistant', status: 'pending', data: { parts: [] } }
+    })
+
+    expect(
+      agentSessionMessageService.settlePendingAssistantMessage({
+        sessionId: SESSION_ID,
+        messageId: ASSISTANT_MESSAGE_ID,
+        runtimeResumeToken: 'runtime-resume-token',
+        status: 'paused',
+        data: { parts: [{ type: 'text', text: 'partial' }] }
+      })
+    ).toBe(true)
+    expect(
+      dbh.db
+        .select({
+          status: agentSessionMessageTable.status,
+          data: agentSessionMessageTable.data,
+          runtimeResumeToken: agentSessionMessageTable.runtimeResumeToken
+        })
+        .from(agentSessionMessageTable)
+        .where(eq(agentSessionMessageTable.id, ASSISTANT_MESSAGE_ID))
+        .get()
+    ).toEqual({
+      status: 'paused',
+      data: { parts: [{ type: 'text', text: 'partial' }] },
+      runtimeResumeToken: 'runtime-resume-token'
+    })
+
+    expect(
+      agentSessionMessageService.settlePendingAssistantMessage({
+        sessionId: SESSION_ID,
+        messageId: ASSISTANT_MESSAGE_ID,
+        status: 'error',
+        data: { parts: [] }
+      })
+    ).toBe(false)
+    expect(
+      agentSessionMessageService.settlePendingAssistantMessage({
+        sessionId: SESSION_ID,
+        messageId: '018f6ed6-73b8-7f40-8d0d-9bb2f8f1d099',
+        status: 'paused',
+        data: { parts: [] }
+      })
+    ).toBe(false)
+    expect(dbh.db.select().from(agentSessionMessageTable).all()).toHaveLength(1)
   })
 
   describe('findCrashOrphanedAssistantMessages + resolveCrashOrphanedMessages (boot reconcile)', () => {
@@ -444,14 +489,16 @@ describe('AgentSessionMessageService', () => {
       { publishDataChange: true }
     )
 
-    expect(notifyDataApiDataChangeMock).toHaveBeenLastCalledWith([
-      {
-        endpoint: '/agent-sessions/:sessionId/messages',
-        kind: 'membership',
-        routeParams: { sessionId: SESSION_ID },
-        entityIds: [USER_MESSAGE_ID]
-      }
-    ])
+    expect(publishedEffects).toHaveBeenLastCalledWith(
+      expect.arrayContaining([
+        {
+          endpoint: '/agent-sessions/:sessionId/messages',
+          kind: 'membership',
+          routeParams: { sessionId: SESSION_ID },
+          entityIds: [USER_MESSAGE_ID]
+        }
+      ])
+    )
 
     agentSessionMessageService.saveMessage(
       {
@@ -465,14 +512,16 @@ describe('AgentSessionMessageService', () => {
       { publishDataChange: true }
     )
 
-    expect(notifyDataApiDataChangeMock).toHaveBeenLastCalledWith([
-      {
-        endpoint: '/agent-sessions/:sessionId/messages',
-        kind: 'projection',
-        routeParams: { sessionId: SESSION_ID },
-        entityIds: [USER_MESSAGE_ID]
-      }
-    ])
+    expect(publishedEffects).toHaveBeenLastCalledWith(
+      expect.arrayContaining([
+        {
+          endpoint: '/agent-sessions/:sessionId/messages',
+          kind: 'projection',
+          routeParams: { sessionId: SESSION_ID },
+          entityIds: [USER_MESSAGE_ID]
+        }
+      ])
+    )
   })
 
   it('reads and updates message data within the owning Agent session', async () => {
@@ -551,14 +600,16 @@ describe('AgentSessionMessageService', () => {
       expect.objectContaining({ toolCallId: 'task-root' }),
       expect.objectContaining({ type: 'text', text: 'Subagent finished' })
     ])
-    expect(notifyDataApiDataChangeMock).toHaveBeenCalledWith([
-      {
-        endpoint: '/agent-sessions/:sessionId/messages',
-        kind: 'projection',
-        routeParams: { sessionId: SESSION_ID },
-        entityIds: [ASSISTANT_MESSAGE_ID]
-      }
-    ])
+    expect(publishedEffects).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        {
+          endpoint: '/agent-sessions/:sessionId/messages',
+          kind: 'projection',
+          routeParams: { sessionId: SESSION_ID },
+          entityIds: [ASSISTANT_MESSAGE_ID]
+        }
+      ])
+    )
   })
 
   it('keeps the session timestamp aligned with a newly saved message batch', async () => {

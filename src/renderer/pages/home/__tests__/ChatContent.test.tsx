@@ -1,10 +1,10 @@
 import type * as ToolApprovalOverridesModule from '@renderer/components/composer/useToolApprovalComposerOverrides'
 import type { ExecutionFinishEvent } from '@renderer/services/aiTransport'
-import type { ComposerChatTarget } from '@shared/ai/transport'
+import type { ActiveExecution, ComposerChatTarget } from '@shared/ai/transport'
 import type { CherryMessagePart, CherryUIMessage } from '@shared/data/types/message'
 import { mockUseInvalidateCache, mockUseMutation } from '@test-mocks/renderer/useDataApi'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { act, type ReactNode } from 'react'
+import { act, type ReactNode, useEffect, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import ChatContent from '../ChatContent'
@@ -34,6 +34,57 @@ const mockExecutionOverlay = vi.hoisted(() => ({ current: null as any }))
 const mockUseExecutionOverlay = vi.hoisted(() =>
   vi.fn<(...args: unknown[]) => unknown>(() => mockExecutionOverlay.current)
 )
+
+function useExecutionOverlayMock(topicId: string, executions: ActiveExecution[]) {
+  const [seed, setSeed] = useState<{
+    topicId: string
+    messages: CherryUIMessage[]
+    executions: ActiveExecution[]
+    activeNodeOverride: { previousActiveNodeId: string | null; activeNodeId: string } | null
+  }>({ topicId, messages: [], executions: [], activeNodeOverride: null })
+  useEffect(() => {
+    setSeed({ topicId, messages: [], executions: [], activeNodeOverride: null })
+  }, [topicId])
+  const current = mockExecutionOverlay.current ?? {}
+  const topicSeed = seed.topicId === topicId ? seed : { messages: [], executions: [], activeNodeOverride: null }
+  return {
+    attempts: [],
+    clear: vi.fn(),
+    reset: vi.fn(),
+    disposeOverlay: vi.fn(),
+    ...current,
+    optimisticMessages: current.optimisticMessages ?? topicSeed.messages,
+    projectedExecutions: current.projectedExecutions ?? [...executions, ...topicSeed.executions],
+    activeNodeOverride: current.activeNodeOverride ?? topicSeed.activeNodeOverride,
+    seedReservations:
+      current.seedReservations ??
+      ((
+        messages: CherryUIMessage[],
+        openedExecutions: ActiveExecution[],
+        decision: { move: string } | undefined,
+        previous: string | null
+      ) =>
+        // Accumulates like the real service (`entry.optimisticMessages.set(...)`): a later
+        // seed (e.g. the stream-open ack) must not drop earlier reservations (forked user).
+        setSeed((prev) => {
+          const prevSeed =
+            prev.topicId === topicId
+              ? prev
+              : { messages: [] as CherryUIMessage[], executions: [] as ActiveExecution[], activeNodeOverride: null }
+          const merged = new Map<string, CherryUIMessage>()
+          for (const message of [...prevSeed.messages, ...messages]) merged.set(message.id, message)
+          return {
+            topicId,
+            messages: [...merged.values()],
+            executions: [...prevSeed.executions, ...openedExecutions],
+            activeNodeOverride:
+              decision?.move === 'keep' || !messages.at(-1)?.id
+                ? prevSeed.activeNodeOverride
+                : { previousActiveNodeId: previous, activeNodeId: messages.at(-1)!.id }
+          }
+        }))
+  }
+}
 type ToolApprovalOverridesModuleType = typeof ToolApprovalOverridesModule
 type ToolApprovalOverridesOptions = Parameters<ToolApprovalOverridesModuleType['useToolApprovalComposerOverrides']>[0]
 const mockToolApprovalOverridesOptions = vi.hoisted(() => ({
@@ -322,7 +373,7 @@ describe('ChatContent', () => {
       disposeOverlay: vi.fn(),
       reset: vi.fn()
     }
-    mockUseExecutionOverlay.mockImplementation(() => mockExecutionOverlay.current)
+    mockUseExecutionOverlay.mockImplementation(useExecutionOverlayMock as never)
     mockToolApprovalOverridesOptions.current = undefined
 
     ;(window as any).api = { ...originalApi }
@@ -467,7 +518,7 @@ describe('ChatContent', () => {
     })
   })
 
-  it('resend opens a regenerate stream and seeds reserved messages without waiting for stream terminal', async () => {
+  it('resend opens a regenerate stream without waiting for stream terminal', async () => {
     const historyUser = createUiMessage('history-user', 'user')
     const historyAssistant = {
       ...createUiMessage('history-assistant', 'assistant'),
@@ -489,7 +540,7 @@ describe('ChatContent', () => {
     streamOpen.mockResolvedValueOnce({
       mode: 'started',
       reservedMessages: [reservedAssistant],
-      activeExecutions: [{ executionId: 'provider::model-a', anchorMessageId: 'reserved-assistant' }]
+      activeExecutions: [{ executionId: 'provider::model-a', attemptId: 1, anchorMessageId: 'reserved-assistant' }]
     })
     mockUseTopicMessages.mockReturnValue({
       uiMessages: [historyUser, historyAssistant],
@@ -525,14 +576,6 @@ describe('ChatContent', () => {
       })
     )
     expect(regenerate).not.toHaveBeenCalled()
-    await waitFor(() => {
-      expect(mockUseExecutionOverlay).toHaveBeenLastCalledWith(
-        'topic-1',
-        [{ executionId: 'provider::model-a', anchorMessageId: 'reserved-assistant' }],
-        expect.any(Array),
-        expect.any(Object)
-      )
-    })
   })
 
   it('refreshes topic metadata after stream open so time-grouped sidebars can reorder', async () => {
@@ -799,7 +842,7 @@ describe('ChatContent', () => {
     streamOpen.mockResolvedValueOnce({
       mode: 'started',
       reservedMessages: [reservedUser, reservedAssistant],
-      activeExecutions: [{ executionId: 'provider::model', anchorMessageId: 'reserved-assistant' }]
+      activeExecutions: [{ executionId: 'provider::model', attemptId: 1, anchorMessageId: 'reserved-assistant' }]
     })
 
     const view = render(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
@@ -810,14 +853,6 @@ describe('ChatContent', () => {
       })
     })
 
-    await waitFor(() => {
-      expect(mockUseExecutionOverlay).toHaveBeenLastCalledWith(
-        'topic-1',
-        [{ executionId: 'provider::model', anchorMessageId: 'reserved-assistant' }],
-        expect.any(Array),
-        expect.any(Object)
-      )
-    })
     await waitFor(() => {
       expect(onBranchLiveStateChange).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -836,7 +871,7 @@ describe('ChatContent', () => {
       disposeOverlay: vi.fn(),
       reset: vi.fn()
     }
-    mockUseExecutionOverlay.mockImplementation(() => mockExecutionOverlay.current)
+    mockUseExecutionOverlay.mockImplementation(useExecutionOverlayMock as never)
     view.rerender(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
 
     await waitFor(() => {
@@ -953,21 +988,18 @@ describe('ChatContent', () => {
       createdAt: '2026-01-01T00:00:03.000Z',
       updatedAt: '2026-01-01T00:00:03.000Z'
     })
-    const refresh = vi.fn().mockResolvedValue([
-      historyUser,
-      historyAssistant,
-      {
-        id: 'forked-user',
-        role: 'user',
-        parts: editedParts,
-        metadata: {
-          parentId: 'branch-a',
-          siblingsGroupId: 17,
-          status: 'success',
-          createdAt: '2026-01-01T00:00:03.000Z'
-        }
-      } as CherryUIMessage
-    ])
+    const forkedUser = {
+      id: 'forked-user',
+      role: 'user',
+      parts: editedParts,
+      metadata: {
+        parentId: 'branch-a',
+        siblingsGroupId: 17,
+        status: 'success',
+        createdAt: '2026-01-01T00:00:03.000Z'
+      }
+    } as CherryUIMessage
+    const refresh = vi.fn().mockResolvedValue([historyUser, historyAssistant, forkedUser])
     const reservedAssistant = {
       id: 'forked-assistant',
       role: 'assistant',
@@ -1017,7 +1049,7 @@ describe('ChatContent', () => {
       ] as never
     })
 
-    render(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
+    const view = render(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
 
     await act(async () => {
       await mockChatWriteValue.current?.forkAndResend('history-user', editedParts)
@@ -1037,6 +1069,17 @@ describe('ChatContent', () => {
       })
     )
     expect(regenerate).not.toHaveBeenCalled()
+    mockUseTopicMessages.mockReturnValue({
+      uiMessages: [historyUser, historyAssistant, forkedUser],
+      siblingsMap: {},
+      isLoading: false,
+      refresh,
+      activeNodeId: 'forked-user',
+      loadOlder: vi.fn(),
+      hasOlder: false,
+      mutate: vi.fn().mockResolvedValue(undefined)
+    })
+    view.rerender(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
     await waitFor(() => {
       expect(onBranchLiveStateChange).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1078,6 +1121,28 @@ describe('ChatContent', () => {
         isError: false
       })
     })
+
+    // Simulate the post-finish convergence the mocked transport/overlay would do:
+    // the settled execution leaves activeExecutions and the overlay retires its view.
+    mockUseChatWithHistory.mockReturnValue({
+      sendMessage: vi.fn(),
+      regenerate,
+      stop: vi.fn(),
+      error: null,
+      status: 'ready',
+      setMessages,
+      activeExecutions: []
+    })
+    mockExecutionOverlay.current = {
+      overlay: {},
+      liveAssistants: [],
+      optimisticMessages: [],
+      projectedExecutions: [],
+      activeNodeOverride: null,
+      disposeOverlay: vi.fn(),
+      reset: vi.fn()
+    }
+    view.rerender(<ChatContent topic={topic} onBranchLiveStateChange={onBranchLiveStateChange} />)
 
     await waitFor(() => {
       expect(refresh).toHaveBeenCalledTimes(1)
@@ -1398,7 +1463,7 @@ describe('ChatContent', () => {
     )
   })
 
-  it('clears branch live state after all multi-model executions finish in the same tick', async () => {
+  it('defers multi-model retirement to the topic-quiesced refresh barrier', async () => {
     const onBranchLiveStateChange = vi.fn()
     const reservedUser = {
       id: 'reserved-user',
@@ -1472,29 +1537,18 @@ describe('ChatContent', () => {
     })
 
     await waitFor(() => {
-      expect(mockUseExecutionOverlay).toHaveBeenLastCalledWith(
-        'topic-1',
-        [
-          {
-            executionId: 'provider::model-a',
-            attemptId: 1,
-            anchorMessageId: 'reserved-assistant-a'
-          },
-          {
-            executionId: 'provider::model-b',
-            attemptId: 2,
-            anchorMessageId: 'reserved-assistant-b'
-          }
-        ],
-        expect.any(Array),
-        expect.any(Object)
-      )
+      const liveState = onBranchLiveStateChange.mock.calls.at(-1)?.[0]
+      expect(liveState?.nodes.map((node: { id: string }) => node.id)).toEqual([
+        'reserved-user',
+        'reserved-assistant-a',
+        'reserved-assistant-b'
+      ])
     })
 
     const overlayCall = mockUseExecutionOverlay.mock.calls.at(-1)
     expect(overlayCall).toBeDefined()
     const finish = (overlayCall![3] as any).onFinish as (executionId: string, event: ExecutionFinishEvent) => void
-    const disposeOverlay = mockExecutionOverlay.current.disposeOverlay
+    const refreshOnQuiesced = (overlayCall![3] as any).refreshOnQuiesced as () => Promise<unknown>
     refresh.mockClear()
 
     act(() => {
@@ -1506,12 +1560,8 @@ describe('ChatContent', () => {
       })
     })
 
-    await waitFor(() => {
-      expect(refresh).toHaveBeenCalledTimes(1)
-      expect(disposeOverlay).toHaveBeenCalledWith('reserved-assistant-a')
-      expect(onBranchLiveStateChange).not.toHaveBeenLastCalledWith(null)
-    })
-    expect(refresh.mock.invocationCallOrder[0]).toBeLessThan(disposeOverlay.mock.invocationCallOrder[0])
+    expect(refresh).not.toHaveBeenCalled()
+    expect(onBranchLiveStateChange).not.toHaveBeenLastCalledWith(null)
 
     act(() => {
       finish('provider::model-b', {
@@ -1522,9 +1572,11 @@ describe('ChatContent', () => {
       })
     })
 
-    await waitFor(() => {
-      expect(onBranchLiveStateChange).toHaveBeenLastCalledWith(null)
+    expect(refresh).not.toHaveBeenCalled()
+    await act(async () => {
+      await refreshOnQuiesced()
     })
+    expect(refresh).toHaveBeenCalledOnce()
   })
 
   it('regenerate within multi-model group keeps sibling bubbles in the list', async () => {

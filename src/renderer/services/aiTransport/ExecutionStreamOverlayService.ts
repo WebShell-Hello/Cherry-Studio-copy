@@ -16,17 +16,15 @@
  *   `TopicStreamSubscription`'s auto-created branches (attached) or are
  *   replayed from Main's bounded buffer on the next attach (entry dropped);
  *   SQLite persistence is the durable fallback past the buffer.
- * - Terminal handoff is dual-mode. With a consumer mounted, the
- *   status-edge handoff (`useTopicOverlayHandoffOnTerminal` → refresh →
- *   `reset`) owns disposal, unchanged. With `refCount === 0`, the edge
- *   would be unobservable (it is tracked per component instance), so a
+ * - Terminal handoff is driven by TopicQuiesced. Mounted persistent consumers
+ *   register a refresh port and retire snapshots only after it succeeds. With
+ *   `refCount === 0`, no refresh consumer exists, so a
  *   naturally-finished execution drops its overlay immediately — the
  *   persisted DB row owns it. The entry drops once the last reader ends
  *   only after Main says the topic is done; `isTopicDone=false` keeps the
  *   attachment across the gap before a continuation emits its first chunk.
- *   Finished keys are tombstoned in `settledKeys`: a remount
- *   re-reporting a stale set cannot restart them; only an open transport
- *   branch holding a new turn's chunks overrides the tombstone.
+ *   Finished attempts stay fenced in `TopicStreamProjection`: a remount
+ *   re-reporting a stale active set cannot restart them.
  * - `MAX_ENTRIES` LRU eviction of refCount-0 entries is a leak backstop
  *   (lost terminal events, abandoned routing scopes); it cancels readers
  *   first so a truncated stream is never reported as a successful finish.
@@ -41,11 +39,13 @@
  * plus a fresh reader per turn, is the structural anti-pollution guarantee.
  */
 import { loggerService } from '@logger'
-import type { ActiveExecution } from '@shared/ai/transport'
+import { type AttemptId, toAttemptId } from '@shared/ai/attempt'
+import type { ActiveExecution, ActiveNodeDecision } from '@shared/ai/transport'
 import type { CherryMessagePart, CherryUIMessage } from '@shared/data/types/message'
 import type { UniqueModelId } from '@shared/data/types/model'
 import { isToolUIPart, readUIMessageStream } from 'ai'
 
+import { projectActiveExecutions } from './TopicAttemptProjection'
 import { TopicStreamSubscription } from './TopicStreamSubscription'
 
 const logger = loggerService.withContext('ExecutionStreamOverlayService')
@@ -57,19 +57,40 @@ export interface ExecutionFinishEvent {
   isError: boolean
 }
 
+export interface ExecutionOverlayAttempt {
+  attemptId: number
+  phase: 'active' | 'settled'
+  message: CherryUIMessage
+  isAbort: boolean
+  isError: boolean
+}
+
+export interface ExecutionOverlayActiveNodeOverride {
+  previousActiveNodeId: string | null
+  activeNodeId: string
+}
+
 interface ExecutionOverlayView {
   /** messageId -> latest streamed parts. messageId = anchorMessageId, or the
    *  start-chunk id when the execution has no pre-allocated row (temp topic). */
   overlay: Record<string, CherryMessagePart[]>
   /** Latest assistant snapshot per execution, in insertion order. */
   liveAssistants: CherryUIMessage[]
+  /** One record per attempt. Terminal handoff updates the existing record in place. */
+  attempts: ExecutionOverlayAttempt[]
+  /** Command reservations retained until the quiesced DB refresh succeeds. */
+  optimisticMessages: CherryUIMessage[]
+  /** Main status plus command-receipt attempts, reconciled by AttemptId. */
+  projectedExecutions: ActiveExecution[]
+  activeNodeOverride: ExecutionOverlayActiveNodeOverride | null
+  refreshError: Error | null
 }
 
 type FinishListener = (executionId: string, event: ExecutionFinishEvent) => void
 
 interface ReaderHandle {
   executionId: UniqueModelId
-  attemptId: number
+  attemptId: AttemptId
   anchorMessageId?: string
   cancel: () => void
   unregister: () => void
@@ -86,24 +107,33 @@ interface ConsumerContribution {
   getSeedMessages: () => CherryUIMessage[]
 }
 
+interface ExecutionCandidate {
+  execution: ActiveExecution
+  seedFromEmpty?: boolean
+  seed: ConsumerContribution
+}
+
 interface Entry {
   topicId: string
   sub: TopicStreamSubscription
   dropped: boolean
   refCount: number
   desired: Map<object, ConsumerContribution>
-  /** executionId -> latest message snapshot. Retained after a reader tears
+  optimisticMessages: Map<string, CherryUIMessage>
+  optimisticMessageWatermarks: Map<string, AttemptId>
+  optimisticExecutions: Map<AttemptId, ActiveExecution>
+  optimisticSeeds: Map<AttemptId, () => CherryUIMessage[]>
+  activeNodeOverride: ExecutionOverlayActiveNodeOverride | null
+  refreshError: Error | null
+  /** attemptId -> latest message snapshot. Retained after a reader tears
    *  down (final frame / Phase 2 last-good) until the same execution
    *  restarts, an explicit dispose, or the entry is dropped. */
-  snapshots: Record<string, CherryUIMessage>
+  snapshots: Map<AttemptId, CherryUIMessage>
+  settlements: Map<AttemptId, Pick<ExecutionFinishEvent, 'isAbort' | 'isError'>>
   view: ExecutionOverlayView
-  pendingSnapshots: Map<string, PendingSnapshot>
-  readerVersions: Map<string, number>
-  readers: Map<string, ReaderHandle>
-  /** Terminal reader keys that remain reported by a mounted consumer. Keep
-   *  them satisfied until the key leaves the desired set so an overlay
-   *  publication render cannot restart the just-finished execution. */
-  settledKeys: Set<string>
+  pendingSnapshots: Map<AttemptId, PendingSnapshot>
+  readerVersions: Map<AttemptId, number>
+  readers: Map<AttemptId, ReaderHandle>
   /** In-flight reader loops. Kept separately from `readers` so cancellation
    *  can retire a handle before its async loop reaches `finally`. */
   liveReaderCount: number
@@ -145,12 +175,13 @@ function commitIntervalMs(pending: Iterable<PendingSnapshot>): number {
 // so a consumer mutation would silently poison every topic in the window.
 const EMPTY_VIEW: ExecutionOverlayView = Object.freeze({
   overlay: Object.freeze({}),
-  liveAssistants: Object.freeze([]) as unknown as CherryUIMessage[]
+  liveAssistants: Object.freeze([]) as unknown as CherryUIMessage[],
+  attempts: Object.freeze([]) as unknown as ExecutionOverlayAttempt[],
+  optimisticMessages: Object.freeze([]) as unknown as CherryUIMessage[],
+  projectedExecutions: Object.freeze([]) as unknown as ActiveExecution[],
+  activeNodeOverride: null,
+  refreshError: null
 })
-
-function executionKey(executionId: UniqueModelId, anchorMessageId?: string, attemptId?: number): string {
-  return JSON.stringify([executionId, anchorMessageId ?? null, attemptId ?? null])
-}
 
 function pickSeed(
   uiMessages: CherryUIMessage[],
@@ -233,13 +264,57 @@ function shareSettledPartReferences(
   return reusedAny ? shared : next
 }
 
-function computeView(snapshots: Record<string, CherryUIMessage>): ExecutionOverlayView {
+function sameExecutionContribution(
+  previous: readonly ActiveExecution[] | undefined,
+  next: readonly ActiveExecution[]
+): boolean {
+  if (!previous || previous.length !== next.length) return false
+  return next.every((execution, index) => {
+    const before = previous[index]
+    return (
+      before.executionId === execution.executionId &&
+      before.attemptId === execution.attemptId &&
+      before.anchorMessageId === execution.anchorMessageId &&
+      before.seedFromEmpty === execution.seedFromEmpty
+    )
+  })
+}
+
+function computeView(
+  snapshots: ReadonlyMap<AttemptId, CherryUIMessage>,
+  settlements: ReadonlyMap<AttemptId, Pick<ExecutionFinishEvent, 'isAbort' | 'isError'>>,
+  optimisticMessages: ReadonlyMap<string, CherryUIMessage>,
+  projectedExecutions: ActiveExecution[],
+  activeNodeOverride: ExecutionOverlayActiveNodeOverride | null,
+  refreshError: Error | null
+): ExecutionOverlayView {
   const overlay: Record<string, CherryMessagePart[]> = {}
-  for (const snapshot of Object.values(snapshots)) {
+  for (const snapshot of snapshots.values()) {
     if (snapshot?.parts?.length) overlay[snapshot.id] = snapshot.parts as CherryMessagePart[]
   }
-  const liveAssistants = Object.values(snapshots).filter((s): s is CherryUIMessage => s?.role === 'assistant')
-  return { overlay, liveAssistants }
+  const liveAssistants = [...snapshots.values()].filter((s): s is CherryUIMessage => s?.role === 'assistant')
+  const attempts = [...snapshots].flatMap(([attemptId, message]) => {
+    if (message.role !== 'assistant') return []
+    const terminal = settlements.get(attemptId)
+    return [
+      {
+        attemptId,
+        phase: terminal ? ('settled' as const) : ('active' as const),
+        message,
+        isAbort: terminal?.isAbort ?? false,
+        isError: terminal?.isError ?? false
+      }
+    ]
+  })
+  return {
+    overlay,
+    liveAssistants,
+    attempts,
+    optimisticMessages: [...optimisticMessages.values()],
+    projectedExecutions,
+    activeNodeOverride,
+    refreshError
+  }
 }
 
 export class ExecutionStreamOverlayService {
@@ -281,75 +356,73 @@ export class ExecutionStreamOverlayService {
   ): void {
     const entry = this.#entries.get(topicId)
     if (!entry) return
+    const previousContribution = entry.desired.get(consumer)?.executions
     entry.desired.set(consumer, { executions, getSeedMessages })
 
-    const union = new Map<
-      string,
-      {
-        executionId: UniqueModelId
-        attemptId: number
-        anchorMessageId?: string
-        seedFromEmpty?: boolean
-        seed: ConsumerContribution
-      }
-    >()
+    const candidates = new Map<AttemptId, ExecutionCandidate>()
+    for (const [attemptId, execution] of entry.optimisticExecutions) {
+      const getSeedMessages = entry.optimisticSeeds.get(attemptId)
+      if (!getSeedMessages) continue
+      candidates.set(attemptId, {
+        execution,
+        seedFromEmpty: execution.seedFromEmpty,
+        seed: { executions: [execution], getSeedMessages }
+      })
+    }
     for (const contribution of entry.desired.values()) {
-      for (const { executionId, attemptId, anchorMessageId, seedFromEmpty } of contribution.executions) {
-        const key = executionKey(executionId, anchorMessageId, attemptId)
-        const existing = union.get(key)
+      for (const execution of contribution.executions) {
+        const attemptId = toAttemptId(execution.attemptId)
+        const existing = candidates.get(attemptId)
         if (!existing) {
-          union.set(key, { executionId, attemptId, anchorMessageId, seedFromEmpty, seed: contribution })
-        } else if (seedFromEmpty && !existing.seedFromEmpty) {
-          union.set(key, { ...existing, seedFromEmpty: true })
+          candidates.set(attemptId, { execution, seedFromEmpty: execution.seedFromEmpty, seed: contribution })
+        } else if (execution.seedFromEmpty && !existing.seedFromEmpty) {
+          candidates.set(attemptId, { ...existing, seedFromEmpty: true })
         }
       }
     }
-
-    for (const key of entry.settledKeys) {
-      if (!union.has(key)) entry.settledKeys.delete(key)
+    const union = new Map<AttemptId, ExecutionCandidate>()
+    for (const execution of projectActiveExecutions([...candidates.values()].map((candidate) => candidate.execution))) {
+      const attemptId = toAttemptId(execution.attemptId)
+      const candidate = candidates.get(attemptId)
+      if (candidate) union.set(attemptId, candidate)
     }
 
     if (entry.needsRemountReconcile) {
       entry.needsRemountReconcile = false
-      const liveExecutionIds = new Set([...union.values()].map((item) => item.executionId as string))
+      const liveAttemptIds = new Set([...union.keys(), ...entry.readers.keys()])
       let next = entry.snapshots
-      for (const executionId of Object.keys(entry.snapshots)) {
-        if (liveExecutionIds.has(executionId)) continue
-        entry.pendingSnapshots.delete(executionId)
-        entry.readerVersions.set(executionId, (entry.readerVersions.get(executionId) ?? 0) + 1)
-        if (next === entry.snapshots) next = { ...entry.snapshots }
-        delete next[executionId]
+      for (const attemptId of entry.snapshots.keys()) {
+        if (liveAttemptIds.has(attemptId)) continue
+        entry.pendingSnapshots.delete(attemptId)
+        entry.settlements.delete(attemptId)
+        entry.readerVersions.set(attemptId, (entry.readerVersions.get(attemptId) ?? 0) + 1)
+        if (next === entry.snapshots) next = new Map(entry.snapshots)
+        next.delete(attemptId)
       }
       this.#commitSnapshots(entry, next)
     }
 
     for (const [key, handle] of [...entry.readers]) {
       if (union.has(key)) continue
+      // Main's finalizing broadcast removes the attempt from activeExecutions
+      // before persistence. Keep its transport reader until the settled terminal
+      // fence closes the branch, so the overlay survives the handoff window.
+      if (!entry.sub.isSettled(key)) continue
       handle.cancel()
       handle.unregister()
       entry.readers.delete(key)
     }
 
-    for (const [key, item] of union) {
-      if (entry.readers.has(key)) continue
-      if (entry.settledKeys.has(key)) {
-        // A finished key restarts only on fresh transport evidence: a new
-        // turn's chunks queue in an open branch, while a stale consumer
-        // report has none — restarting on the latter would orphan a zombie
-        // reader on a stream that already ended (A7).
-        if (!entry.sub.hasOpenBranch(item.executionId, item.anchorMessageId, item.attemptId)) continue
-        entry.settledKeys.delete(key)
-      }
-      this.#startReader(
-        entry,
-        key,
-        item.executionId,
-        item.attemptId,
-        item.anchorMessageId,
-        item.seedFromEmpty,
-        item.seed.getSeedMessages
-      )
+    for (const [attemptId, item] of union) {
+      if (entry.readers.has(attemptId) || entry.sub.isSettled(attemptId)) continue
+      const { executionId, anchorMessageId } = item.execution
+      this.#startReader(entry, attemptId, executionId, anchorMessageId, item.seedFromEmpty, item.seed.getSeedMessages)
     }
+    // Publish only on a content-level contribution change. The hook's sync effect re-runs on
+    // every consumer render (fresh `activeExecutions` identity); an unconditional publish here
+    // hands useSyncExternalStore a new view each time — an allocate-until-OOM render loop.
+    // Snapshot-affecting paths above publish through #commitSnapshots on their own.
+    if (!sameExecutionContribution(previousContribution, executions)) this.#publishView(entry)
   }
 
   subscribe(topicId: string, listener: () => void): () => void {
@@ -363,11 +436,61 @@ export class ExecutionStreamOverlayService {
     return this.#entries.get(topicId)?.view ?? EMPTY_VIEW
   }
 
+  seedReservations(
+    topicId: string,
+    messages: readonly CherryUIMessage[],
+    executions: readonly ActiveExecution[],
+    activeNodeDecision: ActiveNodeDecision | undefined,
+    previousActiveNodeId: string | null,
+    getSeedMessages: () => CherryUIMessage[]
+  ): void {
+    const entry = this.#entries.get(topicId)
+    if (!entry) return
+    const reservationWatermark = toAttemptId(Math.max(0, ...executions.map((execution) => execution.attemptId)))
+    for (const message of messages) {
+      entry.optimisticMessages.set(message.id, message)
+      entry.optimisticMessageWatermarks.set(message.id, reservationWatermark)
+    }
+    for (const execution of executions) {
+      const attemptId = toAttemptId(execution.attemptId)
+      entry.optimisticExecutions.set(attemptId, execution)
+      entry.optimisticSeeds.set(attemptId, getSeedMessages)
+      if (!entry.readers.has(attemptId) && !entry.sub.isSettled(attemptId)) {
+        this.#startReader(
+          entry,
+          attemptId,
+          execution.executionId,
+          execution.anchorMessageId,
+          execution.seedFromEmpty,
+          getSeedMessages
+        )
+      }
+    }
+    if (activeNodeDecision?.move !== 'keep') {
+      const activeNodeId = messages.at(-1)?.id
+      if (activeNodeId) entry.activeNodeOverride = { previousActiveNodeId, activeNodeId }
+    }
+    this.#publishView(entry)
+  }
+
   onFinish(topicId: string, listener: FinishListener): () => void {
     const entry = this.#entries.get(topicId)
     if (!entry) return () => {}
     entry.finishListeners.add(listener)
     return () => entry.finishListeners.delete(listener)
+  }
+
+  onTopicQuiesced(topicId: string, listener: Parameters<TopicStreamSubscription['onTopicQuiesced']>[0]): () => void {
+    const entry = this.#entries.get(topicId)
+    if (!entry) return () => {}
+    return entry.sub.onTopicQuiesced(listener)
+  }
+
+  setRefreshError(topicId: string, error: Error | null): void {
+    const entry = this.#entries.get(topicId)
+    if (!entry || entry.refreshError === error) return
+    entry.refreshError = error
+    this.#publishView(entry)
   }
 
   /** Drop one overlay/snapshot entry by its message id (post-persist handoff).
@@ -377,16 +500,17 @@ export class ExecutionStreamOverlayService {
   disposeOverlay(topicId: string, messageId: string): void {
     const entry = this.#entries.get(topicId)
     if (!entry) return
-    const snapshotEntry = Object.entries(entry.snapshots).find(([, snapshot]) => snapshot.id === messageId)
+    const snapshotEntry = [...entry.snapshots].find(([, snapshot]) => snapshot.id === messageId)
     const pendingEntry = [...entry.pendingSnapshots].find(([, item]) => item.snapshot.id === messageId)
-    const executionId = snapshotEntry?.[0] ?? pendingEntry?.[0]
-    if (!executionId || this.#liveReaderExecutionIds(entry).has(executionId)) return
-    entry.pendingSnapshots.delete(executionId)
-    entry.readerVersions.set(executionId, (entry.readerVersions.get(executionId) ?? 0) + 1)
+    const attemptId = snapshotEntry?.[0] ?? pendingEntry?.[0]
+    if (attemptId === undefined || entry.readers.has(attemptId)) return
+    entry.pendingSnapshots.delete(attemptId)
+    entry.settlements.delete(attemptId)
+    entry.readerVersions.set(attemptId, (entry.readerVersions.get(attemptId) ?? 0) + 1)
     if (entry.pendingSnapshots.size === 0) this.#cancelFrame(entry)
     if (snapshotEntry) {
-      const next = { ...entry.snapshots }
-      delete next[snapshotEntry[0]]
+      const next = new Map(entry.snapshots)
+      next.delete(snapshotEntry[0])
       this.#commitSnapshots(entry, next)
     }
   }
@@ -397,23 +521,48 @@ export class ExecutionStreamOverlayService {
   reset(topicId: string): void {
     const entry = this.#entries.get(topicId)
     if (!entry) return
-    const liveExecutionIds = this.#liveReaderExecutionIds(entry)
-    if (liveExecutionIds.size === 0) {
-      this.clear(topicId)
-      return
-    }
+    const settled = (attemptId: AttemptId) => entry.settlements.has(attemptId) || entry.sub.isSettled(attemptId)
+    this.#retire(entry, settled, settled)
+  }
+
+  /** Retire only records covered by one cycle's durable barrier. */
+  retireThrough(topicId: string, throughAttemptId: number): void {
+    const entry = this.#entries.get(topicId)
+    if (!entry) return
+    const watermark = toAttemptId(throughAttemptId)
+    const covered = (attemptId: AttemptId) => attemptId <= watermark
+    this.#retire(entry, covered, covered)
+  }
+
+  #retire(entry: Entry, coversAttempt: (id: AttemptId) => boolean, coversMessage: (id: AttemptId) => boolean): void {
     let next = entry.snapshots
-    for (const executionId of new Set([...Object.keys(entry.snapshots), ...entry.pendingSnapshots.keys()])) {
-      if (liveExecutionIds.has(executionId)) continue
-      entry.pendingSnapshots.delete(executionId)
-      entry.readerVersions.set(executionId, (entry.readerVersions.get(executionId) ?? 0) + 1)
-      if (executionId in next) {
-        if (next === entry.snapshots) next = { ...entry.snapshots }
-        delete next[executionId]
+    for (const attemptId of new Set([...entry.snapshots.keys(), ...entry.pendingSnapshots.keys()])) {
+      if (!coversAttempt(attemptId)) continue
+      const handle = entry.readers.get(attemptId)
+      if (handle) {
+        handle.cancel()
+        handle.unregister()
+        entry.readers.delete(attemptId)
+      }
+      entry.pendingSnapshots.delete(attemptId)
+      entry.settlements.delete(attemptId)
+      entry.optimisticExecutions.delete(attemptId)
+      entry.optimisticSeeds.delete(attemptId)
+      entry.readerVersions.set(attemptId, (entry.readerVersions.get(attemptId) ?? 0) + 1)
+      if (next.has(attemptId)) {
+        if (next === entry.snapshots) next = new Map(entry.snapshots)
+        next.delete(attemptId)
       }
     }
+    for (const [messageId, messageWatermark] of entry.optimisticMessageWatermarks) {
+      if (!coversMessage(messageWatermark)) continue
+      entry.optimisticMessageWatermarks.delete(messageId)
+      entry.optimisticMessages.delete(messageId)
+      if (entry.activeNodeOverride?.activeNodeId === messageId) entry.activeNodeOverride = null
+    }
     if (entry.pendingSnapshots.size === 0) this.#cancelFrame(entry)
-    this.#commitSnapshots(entry, next)
+    if (next === entry.snapshots) this.#publishView(entry)
+    else this.#commitSnapshots(entry, next)
   }
 
   /** Destructively drop every overlay/snapshot entry, including live readers'
@@ -423,7 +572,15 @@ export class ExecutionStreamOverlayService {
     if (!entry) return
     this.#invalidatePending(entry)
     entry.readerVersions.clear()
-    if (Object.keys(entry.snapshots).length > 0) this.#commitSnapshots(entry, {})
+    entry.settlements.clear()
+    entry.optimisticMessages.clear()
+    entry.optimisticMessageWatermarks.clear()
+    entry.optimisticExecutions.clear()
+    entry.optimisticSeeds.clear()
+    entry.activeNodeOverride = null
+    entry.refreshError = null
+    if (entry.snapshots.size > 0) this.#commitSnapshots(entry, new Map())
+    else this.#publishView(entry)
   }
 
   // ── internals ──────────────────────────────────────────────────────
@@ -440,12 +597,18 @@ export class ExecutionStreamOverlayService {
       dropped: false,
       refCount: 0,
       desired: new Map(),
-      snapshots: {},
+      optimisticMessages: new Map(),
+      optimisticMessageWatermarks: new Map(),
+      optimisticExecutions: new Map(),
+      optimisticSeeds: new Map(),
+      activeNodeOverride: null,
+      refreshError: null,
+      snapshots: new Map(),
+      settlements: new Map(),
       view: EMPTY_VIEW,
       pendingSnapshots: new Map(),
       readerVersions: new Map(),
       readers: new Map(),
-      settledKeys: new Set(),
       liveReaderCount: 0,
       epoch: 0,
       commitTimer: null,
@@ -465,13 +628,21 @@ export class ExecutionStreamOverlayService {
     sub.onBranchesRetired((branches) => {
       if (this.#entries.get(topicId) !== entry) return
       for (const branch of branches) {
-        const key = executionKey(branch.executionId, branch.anchorMessageId, branch.attemptId)
-        entry.settledKeys.add(key)
-        const handle = entry.readers.get(key)
-        if (!handle) continue
-        handle.cancel()
-        handle.unregister()
-        entry.readers.delete(key)
+        const { attemptId } = branch
+        const handle = entry.readers.get(attemptId)
+        if (handle) {
+          handle.cancel()
+          handle.unregister()
+          entry.readers.delete(attemptId)
+        }
+        entry.pendingSnapshots.delete(attemptId)
+        entry.settlements.delete(attemptId)
+        entry.readerVersions.set(attemptId, (entry.readerVersions.get(attemptId) ?? 0) + 1)
+        if (entry.snapshots.has(attemptId)) {
+          const next = new Map(entry.snapshots)
+          next.delete(attemptId)
+          this.#commitSnapshots(entry, next)
+        }
       }
       this.#maybeDrop(entry)
     })
@@ -518,12 +689,6 @@ export class ExecutionStreamOverlayService {
     this.#dropEntry(entry)
   }
 
-  #liveReaderExecutionIds(entry: Entry): Set<string> {
-    const ids = new Set<string>()
-    for (const handle of entry.readers.values()) ids.add(handle.executionId as string)
-    return ids
-  }
-
   #dropEntry(entry: Entry): void {
     if (entry.dropped) return
     entry.dropped = true
@@ -534,33 +699,21 @@ export class ExecutionStreamOverlayService {
 
   #startReader(
     entry: Entry,
-    key: string,
+    attemptId: AttemptId,
     executionId: UniqueModelId,
-    attemptId: number,
     anchorMessageId: string | undefined,
     seedFromEmpty: boolean | undefined,
     getSeedMessages: () => CherryUIMessage[]
   ): void {
     const branch = entry.sub.register(executionId, anchorMessageId, attemptId)
     if (!entry.sub.hasOpenBranch(executionId, anchorMessageId, attemptId)) {
-      // A terminal fence can reject stale work after empty-set tombstone pruning.
-      // Do not report its closed stream as success.
-      entry.settledKeys.add(key)
       return
     }
     const readerEpoch = entry.epoch
-    const readerVersion = (entry.readerVersions.get(executionId) ?? 0) + 1
-    entry.readerVersions.set(executionId, readerVersion)
-    entry.pendingSnapshots.delete(executionId)
-    // Readers use execution+anchor keys; snapshots stay executionId-keyed on
-    // the PRECONDITION that at most one anchor is live per execution at a time
-    // (steer continuation hands anchors off sequentially, never in parallel).
-    // New turn for this execution: clear any retained prior snapshot.
-    if (executionId in entry.snapshots) {
-      const next = { ...entry.snapshots }
-      delete next[executionId]
-      this.#commitSnapshots(entry, next)
-    }
+    const readerVersion = (entry.readerVersions.get(attemptId) ?? 0) + 1
+    entry.readerVersions.set(attemptId, readerVersion)
+    entry.pendingSnapshots.delete(attemptId)
+    entry.settlements.delete(attemptId)
 
     let cancelled = false
     let readerFailed = false
@@ -587,7 +740,7 @@ export class ExecutionStreamOverlayService {
         entry.sub.unregister(executionId, anchorMessageId, attemptId)
       }
     }
-    entry.readers.set(key, handle)
+    entry.readers.set(attemptId, handle)
 
     entry.liveReaderCount += 1
     void (async () => {
@@ -608,7 +761,7 @@ export class ExecutionStreamOverlayService {
           )
           const nextSnapshot = sharedParts === snapshot.parts ? snapshot : { ...snapshot, parts: sharedParts }
           last = nextSnapshot
-          this.#queueSnapshot(entry, executionId, nextSnapshot, readerEpoch, readerVersion)
+          this.#queueSnapshot(entry, attemptId, nextSnapshot, readerEpoch, readerVersion)
         }
       } catch (err) {
         // A crashed reader must not be reported as a clean success: transport
@@ -617,25 +770,21 @@ export class ExecutionStreamOverlayService {
         logger.error('execution reader threw', { topicId, executionId, err })
       } finally {
         offTerminal()
-        if (entry.readers.get(key) === handle) {
+        if (entry.readers.get(attemptId) === handle) {
           entry.sub.unregister(executionId, anchorMessageId, attemptId)
-          entry.readers.delete(key)
+          entry.readers.delete(attemptId)
         }
         if (!cancelled) {
-          // Tombstone the finished key: a consumer remounting with a stale
-          // execution set must not restart it. Only fresh transport evidence
-          // (an open branch holding a new turn's chunks) may override — see
-          // the start loop in syncExecutions.
-          entry.settledKeys.add(key)
           if (entry.refCount === 0) {
             // Natural end in the background: the persisted DB row is the
             // authority and the next mount rebuilds from it — this
             // execution's overlay is not worth carrying.
-            entry.pendingSnapshots.delete(executionId)
-            entry.readerVersions.set(executionId, (entry.readerVersions.get(executionId) ?? 0) + 1)
-            if (executionId in entry.snapshots) {
-              const next = { ...entry.snapshots }
-              delete next[executionId]
+            entry.pendingSnapshots.delete(attemptId)
+            entry.settlements.delete(attemptId)
+            entry.readerVersions.set(attemptId, (entry.readerVersions.get(attemptId) ?? 0) + 1)
+            if (entry.snapshots.has(attemptId)) {
+              const next = new Map(entry.snapshots)
+              next.delete(attemptId)
               this.#commitSnapshots(entry, next)
             }
           } else {
@@ -653,6 +802,7 @@ export class ExecutionStreamOverlayService {
                 isAbort: t.isAbort,
                 isError
               }
+              this.#settleAttempt(entry, event)
               for (const listener of [...entry.finishListeners]) {
                 try {
                   listener(executionId, event)
@@ -671,14 +821,14 @@ export class ExecutionStreamOverlayService {
 
   #queueSnapshot(
     entry: Entry,
-    executionId: string,
+    attemptId: AttemptId,
     snapshot: CherryUIMessage,
     epoch: number,
     readerVersion: number
   ): void {
-    if (epoch !== entry.epoch || entry.readerVersions.get(executionId) !== readerVersion) return
+    if (epoch !== entry.epoch || entry.readerVersions.get(attemptId) !== readerVersion) return
 
-    entry.pendingSnapshots.set(executionId, { epoch, readerVersion, snapshot })
+    entry.pendingSnapshots.set(attemptId, { epoch, readerVersion, snapshot })
     const deadline = entry.lastCommitAt + commitIntervalMs(entry.pendingSnapshots.values())
     if (entry.commitTimer !== null) {
       if (entry.commitDeadline !== null && deadline <= entry.commitDeadline) return
@@ -703,21 +853,44 @@ export class ExecutionStreamOverlayService {
     entry.pendingSnapshots = new Map()
 
     let next = entry.snapshots
-    for (const [executionId, item] of pending) {
+    for (const [attemptId, item] of pending) {
       if (item.epoch !== entry.epoch) continue
-      if (entry.readerVersions.get(executionId) !== item.readerVersion) continue
-      if (entry.snapshots[executionId] === item.snapshot) continue
-      if (next === entry.snapshots) next = { ...entry.snapshots }
-      next[executionId] = item.snapshot
+      if (entry.readerVersions.get(attemptId) !== item.readerVersion) continue
+      if (entry.snapshots.get(attemptId) === item.snapshot) continue
+      if (next === entry.snapshots) next = new Map(entry.snapshots)
+      next.set(attemptId, item.snapshot)
     }
     this.#commitSnapshots(entry, next)
   }
 
-  #commitSnapshots(entry: Entry, next: Record<string, CherryUIMessage>): void {
+  #commitSnapshots(entry: Entry, next: Map<AttemptId, CherryUIMessage>): void {
     if (next === entry.snapshots) return
     entry.lastCommitAt = performance.now()
     entry.snapshots = next
-    entry.view = computeView(next)
+    this.#publishView(entry)
+  }
+
+  #settleAttempt(entry: Entry, event: ExecutionFinishEvent): void {
+    const attemptId = toAttemptId(event.attemptId)
+    entry.settlements.set(attemptId, { isAbort: event.isAbort, isError: event.isError })
+    entry.optimisticExecutions.delete(attemptId)
+    entry.optimisticSeeds.delete(attemptId)
+    this.#publishView(entry)
+  }
+
+  #publishView(entry: Entry): void {
+    const projectedExecutions = projectActiveExecutions(
+      [...entry.desired.values()].flatMap(({ executions }) => executions),
+      [...entry.optimisticExecutions.values()]
+    ).filter((execution) => !entry.sub.isSettled(execution.attemptId))
+    entry.view = computeView(
+      entry.snapshots,
+      entry.settlements,
+      entry.optimisticMessages,
+      projectedExecutions,
+      entry.activeNodeOverride,
+      entry.refreshError
+    )
     entry.lastActiveAt = Date.now()
     for (const listener of [...entry.listeners]) {
       try {

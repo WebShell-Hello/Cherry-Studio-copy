@@ -11,12 +11,14 @@ import { topicNamingService } from '@main/services/TopicNamingService'
 import { shouldDeferToolOutput } from '@main/utils/messageOutputProjection'
 import { withIdleTimeout } from '@main/utils/withIdleTimeout'
 import { context as otelContext, type Span, SpanStatusCode, trace } from '@opentelemetry/api'
+import { type AttemptId, toAttemptId } from '@shared/ai/attempt'
 import type {
   ActiveExecution,
   AiStreamAttachRequest,
   AiStreamAttachResponse,
   AiStreamDetachRequest,
-  AiStreamOpenResponse
+  AiStreamOpenResponse,
+  StreamProtocolReplayChunkEvent
 } from '@shared/ai/transport'
 import { aiStreamAdmissionReasons } from '@shared/ai/transport'
 import { isDataApiNotFoundError } from '@shared/data/api/errors'
@@ -30,8 +32,21 @@ import type { UIMessageChunk } from 'ai'
 import { extractAgentSessionId, isAgentSessionTopic } from '../agentSession/topic'
 import { applyTurnOutputAttributes } from '../observability'
 import type { AiStreamRequest, CallOverrides, ContextOwner, InProcessUsageContext } from '../types'
-import { AiStreamAdmissionError, type LiveExecutionChangeAdmission, type LiveExecutionChangeIntent } from './admission'
-import { buildCompactReplay, mergeDeltaPayload, splitDeltaPayload } from './buildCompactReplay'
+import {
+  AiStreamAdmissionError,
+  type DispatchCommandReceipt,
+  type LiveExecutionChangeAdmission,
+  type LiveExecutionChangeIntent,
+  type StreamIntent
+} from './admission'
+import {
+  type AttemptEvent,
+  type AttemptOutcome,
+  executionStatus,
+  isAttemptRunning,
+  isAttemptSettled
+} from './attemptMachine'
+import { buildCompactReplayPlan, mergeDeltaPayload, splitDeltaPayload } from './buildCompactReplay'
 import { dispatchStreamRequest, type MainDispatchRequest } from './context/dispatch'
 import { createChatStreamLifecycle } from './lifecycle/ChatStreamLifecycle'
 import { promptStreamLifecycle } from './lifecycle/PromptStreamLifecycle'
@@ -40,22 +55,45 @@ import { TerminalPersistenceError } from './listeners/PersistenceListener'
 import { isRendererListener, WebContentsListener } from './listeners/WebContentsListener'
 import { MessageRuntimeTimingCollector } from './MessageRuntimeTimingCollector'
 import { pipeStreamLoop } from './pipeStreamLoop'
-import { projectStreamChunkPayloadForRenderer, projectStreamMessageForRenderer } from './rendererPayload'
+import { projectStreamChunkPayloadForRenderer } from './rendererPayload'
+import { TopicStreamAggregate } from './TopicStreamAggregate'
 import type {
   ActiveStream,
   AiStreamManagerConfig,
   CherryUIMessage,
+  StreamChunkMetadata,
   StreamChunkPayload,
+  StreamCleanupPort,
   StreamDoneResult,
   StreamErrorResult,
   StreamExecution,
   StreamListener,
+  StreamPausedResult,
+  StreamPersistencePort,
   TransportTimings
 } from './types'
 import { withReasoningTimingMetadata } from './withReasoningTimingMetadata'
 
 const logger = loggerService.withContext('AiStreamManager')
 type ManagedAiStreamRequest = AiStreamRequest & { usageContext?: InProcessUsageContext }
+
+interface PersistenceDispatchFailure {
+  error: SerializedError
+  durableErrorWritten: boolean
+  blockedPortIds: Set<string>
+}
+
+interface BlockedPersistenceRecovery {
+  topicId: string
+  /** Attempt the deferred durable write once. Returns true when the recovery is finished
+   *  (either it succeeded or the attempt is no longer blocked) and the entry can be dropped. */
+  retry: () => Promise<boolean>
+  /** Explicit give-up (Stop): settle the attempt as error(persistError) and publish the
+   *  terminal without a durable write — boot reconcile converges the DB row later. */
+  abandon: () => Promise<void>
+}
+
+const PERSISTENCE_RETRY_INTERVAL_MS = 5_000
 
 // Renderer→main stream requests (open/attach/detach/abort) are validated by the IpcApi
 // router against `aiRequestSchemas` (src/shared/ipc/schemas/ai.ts) before reaching the
@@ -107,9 +145,13 @@ export interface SendInput {
   models: ReadonlyArray<SendModelSpec>
   /** Upserted by id. */
   listeners: StreamListener[]
+  persistencePorts?: StreamPersistencePort[]
+  cleanupPorts?: StreamCleanupPort[]
   siblingsGroupId?: number
   /** Replace or append one execution in the current live reply group. */
   liveExecutionChange?: LiveExecutionChange
+  /** Immutable result of admission; avoids reclassifying after reservation. */
+  receipt?: DispatchCommandReceipt
   /** Defaults to chat lifecycle. `streamPrompt` passes `promptStreamLifecycle`. */
   lifecycle?: StreamLifecycle
 }
@@ -127,6 +169,8 @@ export interface StartRuntimeTurnInput {
   request: ManagedAiStreamRequest
   runtimeTimingSeed?: MessageRuntimeTiming
   listeners: StreamListener[]
+  persistencePorts?: StreamPersistencePort[]
+  cleanupPorts?: StreamCleanupPort[]
   rootSpan?: Span
   abortController?: AbortController
 }
@@ -140,7 +184,7 @@ export interface ExecutionSnapshot {
   readonly attemptId: number
   readonly anchorMessageId?: string
   readonly seedFromEmpty?: boolean
-  readonly status: StreamExecution['status']
+  readonly status: ReturnType<typeof executionStatus>
   /** Observer-only — execution's own `AbortController.signal`. */
   readonly abortSignal: AbortSignal
   readonly bufferedChunkCount: number
@@ -172,6 +216,10 @@ const DEFAULT_CONFIG: AiStreamManagerConfig = {
 /** `pending` covers the pre-first-chunk window — don't compare against `'streaming'` alone. */
 function isLiveStatus(status: ActiveStream['status']): boolean {
   return status === 'pending' || status === 'streaming'
+}
+
+function isStreamExecuting(stream: ActiveStream | undefined): boolean {
+  return Boolean(stream && stream.aggregate.lifecycleState === 'active' && isLiveStatus(stream.status))
 }
 
 function isPersistedReplyGroupAnchor(
@@ -298,17 +346,24 @@ const nullStreamListener: StreamListener = {
 @ServicePhase(Phase.WhenReady)
 export class AiStreamManager extends BaseService {
   private readonly activeStreams = new Map<string, ActiveStream>()
+  /** Aggregate ownership starts at reservation, before an ActiveStream has runtime resources. */
+  private readonly topicAggregates = new Map<string, TopicStreamAggregate>()
   /** Serialises `prepareDispatch → send` per topic so concurrent `Ai_Stream_Open` can't race
    *  the `hasLiveStream` snapshot and orphan a PENDING placeholder row. */
   private readonly dispatchLock = new KeyedMutex()
   private readonly config: AiStreamManagerConfig
-  private nextStreamTurnSequence = 0
   private nextExecutionAttemptSequence = 0
+  private nextTopicCycleSequence = 0
   /** Per-topic FIFO of steer user-message ids persisted while a turn was live. Chat's analogue of
    *  the agent runtime's `pendingTurns`; drained one continuation turn at a time. */
   private readonly pendingSteers = new Map<
     string,
-    Array<{ userMessageId: string; reasoningEffort?: ReasoningEffortOption; fastMode: boolean }>
+    Array<{
+      continuationId: string
+      userMessageId: string
+      reasoningEffort?: ReasoningEffortOption
+      fastMode: boolean
+    }>
   >()
   /** Topics whose steer continuation is mid-launch — dedups `scheduleNextChatTurn`, mirroring the
    *  agent runtime's explicit launch state. */
@@ -325,6 +380,11 @@ export class AiStreamManager extends BaseService {
   /** In-flight steer-continuation launches (registered synchronously in `scheduleNextChatTurn`),
    *  part of `drainInFlight`'s wait-set — a launch admitted before a pause must be awaited. */
   private readonly inFlightChatContinuations = new Map<string, Promise<void>>()
+  /** Durable terminal writes that failed without even an error marker. They stay topic-owned and
+   *  retry in-process so a transient database outage cannot leave the aggregate open forever. */
+  private readonly blockedPersistenceRecoveries = new Map<string, BlockedPersistenceRecovery>()
+  private readonly activePersistenceRecoveryKeys = new Set<string>()
+  private readonly inFlightPersistenceRecoveries = new Map<Promise<void>, string>()
   /** Shutdown wins over pause-release compensation (same posture as JobManager). */
   private isShuttingDown = false
   /** Constructed once and reused — `dispatchStreamRequest` passes it through `send()`. */
@@ -354,6 +414,7 @@ export class AiStreamManager extends BaseService {
     // in-memory registry is empty, so every still-`pending` assistant row is stale.
     this.reconcileStalePendingMessages()
     this.markReconciled()
+    this.registerInterval(() => this.retryBlockedPersistence(), PERSISTENCE_RETRY_INTERVAL_MS)
     logger.info('AiStreamManager initialized')
   }
 
@@ -505,7 +566,8 @@ export class AiStreamManager extends BaseService {
   listActiveWork(): Array<{ id: string; summary: string }> {
     const work: Array<{ id: string; summary: string }> = []
     for (const [topicId, stream] of this.activeStreams) {
-      if (!isLiveStatus(stream.status)) continue
+      const unsettled = [...stream.executions.values()].some((execution) => !isAttemptSettled(execution.attempt.state))
+      if (!isLiveStatus(stream.status) && !unsettled) continue
       work.push({ id: topicId, summary: `stream:${stream.status} execs=${stream.executions.size}` })
     }
     for (const topicId of new Set(this.inFlightDispatches.values())) {
@@ -514,17 +576,19 @@ export class AiStreamManager extends BaseService {
     for (const topicId of this.inFlightChatContinuations.keys()) {
       work.push({ id: `chat-continuation:${topicId}`, summary: 'steer continuation launching' })
     }
+    for (const [key, recovery] of this.blockedPersistenceRecoveries) {
+      work.push({ id: `persistence-recovery:${key}`, summary: `terminal persistence blocked:${recovery.topicId}` })
+    }
     return work
   }
 
   private drainWaitSet(): Array<[Promise<unknown>, string]> {
     const entries: Array<[Promise<unknown>, string]> = []
     for (const [topicId, stream] of this.activeStreams) {
-      // Only streams that persist are waited on. That's listener-derived, not lifecycle-derived:
+      // Only streams with a durable projection port are waited on:
       // a chunks-only prompt stream (API gateway, orphan translate) is excluded, while a
       // translate-with-persist carries a TranslationBackend PersistenceListener and IS drained.
-      const persistent = [...stream.listeners.keys()].some((id) => id.startsWith('persistence:'))
-      if (!persistent) continue
+      if (stream.persistencePorts.size === 0) continue
       for (const exec of stream.executions.values()) entries.push([exec.loopPromise, topicId])
     }
     for (const [admission, topicId] of this.inFlightDispatches) {
@@ -532,6 +596,9 @@ export class AiStreamManager extends BaseService {
     }
     for (const [topicId, launch] of this.inFlightChatContinuations) {
       entries.push([launch, `chat-continuation:${topicId}`])
+    }
+    for (const [recovery, id] of this.inFlightPersistenceRecoveries) {
+      entries.push([recovery, id])
     }
     for (const [key, write] of topicNamingService.inFlightWrites()) {
       entries.push([write, `naming:${key}`])
@@ -543,6 +610,7 @@ export class AiStreamManager extends BaseService {
    *  WITHOUT draining the set, so a newer hold (or shutdown) inherits the debt. */
   private runReleaseCompensation(): void {
     if (this.isShuttingDown || this.isWriteQuiesced) return
+    void this.retryBlockedPersistence()
     const suppressed = [...this.suppressedChatContinuationTopicIds]
     this.suppressedChatContinuationTopicIds.clear()
     for (const topicId of suppressed) this.scheduleNextChatTurn(topicId)
@@ -559,9 +627,44 @@ export class AiStreamManager extends BaseService {
       const staleIds = messageService.findPendingAssistantMessageIds()
       if (staleIds.length === 0) return
       logger.info('Reconciling crash-orphaned pending assistant messages', { count: staleIds.length })
-      messageService.markMessagesError(staleIds)
+      this.reconcileCrashRecovery(staleIds.length, () => messageService.markMessagesError(staleIds))
     } catch (error) {
       logger.error('Failed to reconcile stale pending messages', { error })
+    }
+  }
+
+  /** Drive DB-only crash orphans through the same deny-by-default attempt transitions.
+   * Their provider execution no longer exists, so the caller supplies the owner-specific write. */
+  reconcileCrashRecovery(count: number, persist: () => void): void {
+    const aggregate = new TopicStreamAggregate('crash-recovery')
+    const attemptIds: AttemptId[] = []
+    const apply = (attemptId: AttemptId, event: AttemptEvent) => {
+      const state = aggregate.attemptState(attemptId)
+      if (!state) throw new Error(`Missing synthetic crash-recovery attempt ${attemptId}`)
+      const result = aggregate.transitionAttempt(attemptId, event)
+      if (!result.ok) throw new Error(`Illegal crash-recovery transition ${state.phase} × ${event.type}`)
+    }
+
+    try {
+      for (let index = 0; index < count; index += 1) {
+        const attemptId = toAttemptId(++this.nextExecutionAttemptSequence)
+        attemptIds.push(attemptId)
+        aggregate.reserveAttempt(attemptId)
+        apply(attemptId, { type: 'launch' })
+        apply(attemptId, { type: 'abort', reason: 'crash-recovery' })
+      }
+      try {
+        persist()
+        for (const attemptId of attemptIds) apply(attemptId, { type: 'persisted' })
+      } catch (error) {
+        const serializedError = serializeError(error)
+        for (const attemptId of attemptIds) {
+          apply(attemptId, { type: 'persist-failed', error: serializedError, durableErrorWritten: false })
+        }
+        throw error
+      }
+    } finally {
+      aggregate.evict()
     }
   }
 
@@ -574,33 +677,351 @@ export class AiStreamManager extends BaseService {
   protected async onStop(): Promise<void> {
     this.isShuttingDown = true
     const activeTopics = [...this.activeStreams.entries()]
-      .filter(([, s]) => isLiveStatus(s.status))
+      .filter(
+        ([, stream]) =>
+          isLiveStatus(stream.status) ||
+          [...stream.executions.values()].some((execution) => !isAttemptSettled(execution.attempt.state))
+      )
       .map(([topicId]) => topicId)
 
-    if (activeTopics.length === 0) return
-    logger.info('Stopping active streams on shutdown', { count: activeTopics.length })
-
     const loopPromises: Promise<void>[] = []
-    for (const topicId of activeTopics) {
-      const stream = this.activeStreams.get(topicId)
-      if (!stream) continue
-      for (const exec of stream.executions.values()) {
-        loopPromises.push(exec.loopPromise)
+    if (activeTopics.length > 0) {
+      logger.info('Stopping active streams on shutdown', { count: activeTopics.length })
+      for (const topicId of activeTopics) {
+        const stream = this.activeStreams.get(topicId)
+        if (!stream) continue
+        for (const exec of stream.executions.values()) {
+          loopPromises.push(exec.loopPromise)
+        }
+        this.abort(topicId, 'app-shutdown')
       }
-      this.abort(topicId, 'app-shutdown')
     }
 
     await Promise.allSettled(loopPromises)
+    await Promise.allSettled([...this.inFlightPersistenceRecoveries.keys()])
   }
 
   // ── Public: unified send ──────────────────────────────────────────
 
+  private decideDispatchCommand(topicId: string, intent: StreamIntent): DispatchCommandReceipt {
+    let admission: LiveExecutionChangeAdmission
+    switch (intent.kind) {
+      case 'append-live':
+        admission = this.admitLiveExecutionChange(topicId, intent.change)
+        break
+      case 'replace-live':
+        admission = this.admitLiveExecutionChange(topicId, intent.change)
+        break
+      case 'start':
+        if ((this.activeStreams.get(topicId)?.aggregate ?? this.topicAggregates.get(topicId))?.hasPendingApprovals()) {
+          throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TOPIC_BUSY)
+        }
+        admission = this.admitLiveExecutionChange(topicId, { mode: 'start', modelCount: intent.modelCount })
+        break
+      case 'continue-conversation':
+      case 'prompt':
+        admission = this.admitLiveExecutionChange(topicId, { mode: 'start', modelCount: 1 })
+        break
+      case 'steer-continuation':
+      case 'runtime-turn':
+        admission = this.activeStreams.get(topicId)?.aggregate.dispatchingContinuationId()
+          ? { mode: 'start-new' }
+          : this.admitLiveExecutionChange(topicId, { mode: 'start', modelCount: 1 })
+        break
+      case 'steer-inject':
+        admission = isStreamExecuting(this.activeStreams.get(topicId)) ? { mode: 'inject' } : { mode: 'start-new' }
+        break
+    }
+    const keepActiveNode =
+      intent.kind === 'replace-live' ||
+      (intent.kind === 'append-live' && admission.mode === 'append-live') ||
+      intent.kind === 'continue-conversation'
+    return { intent, admission, activeNodeDecision: { move: keepActiveNode ? 'keep' : 'advance' } }
+  }
+
+  /**
+   * Re-evaluate admission and synchronously commit reservation plus stream handoff against one
+   * topic state. The callback must not return a promise or schedule work before calling send().
+   */
+  commitDispatchCommand<T>(topicId: string, intent: StreamIntent, commit: (receipt: DispatchCommandReceipt) => T): T {
+    const aggregate = this.activeStreams.get(topicId)?.aggregate ?? this.topicAggregates.get(topicId)
+    const run = () => commit(this.decideDispatchCommand(topicId, intent))
+    return aggregate ? aggregate.runCommand(run) : run()
+  }
+
+  reserveDispatchCommand<T>(
+    topicId: string,
+    intent: StreamIntent,
+    modelCount: number,
+    commit: (receipt: DispatchCommandReceipt) => T
+  ): { receipt: DispatchCommandReceipt; value: T } {
+    const existing = this.activeStreams.get(topicId)
+    if (existing?.aggregate.isQuiescent()) this.evictStream(topicId)
+    const aggregate = this.getOrCreateTopicAggregate(topicId)
+    return aggregate.runCommand(() => {
+      const admission = this.decideDispatchCommand(topicId, intent)
+      const reservedAttemptIds = Array.from({ length: modelCount }, () => {
+        const attemptId = toAttemptId(++this.nextExecutionAttemptSequence)
+        aggregate.reserveAttempt(attemptId)
+        return attemptId
+      })
+      const receipt: DispatchCommandReceipt = { ...admission, reservedAttemptIds }
+      try {
+        const value = commit(receipt)
+        if (intent.kind === 'continue-conversation') {
+          const stream = this.activeStreams.get(topicId)
+          const execution = stream
+            ? [...stream.executions.values()].find((candidate) => candidate.anchorMessageId === intent.anchorMessageId)
+            : undefined
+          if (execution) aggregate.clearApprovals(execution.attemptId)
+        }
+        return { receipt, value }
+      } catch (error) {
+        for (const attemptId of reservedAttemptIds) aggregate.forgetAttempt(attemptId)
+        if (!this.activeStreams.has(topicId) && !aggregate.hasUnsettledAttempts()) this.topicAggregates.delete(topicId)
+        throw error
+      }
+    })
+  }
+
+  failDispatchReservation(
+    receipt: DispatchCommandReceipt,
+    topicId: string,
+    error: SerializedError,
+    persist: () => void,
+    attempts: ReadonlyArray<{ modelId: UniqueModelId; anchorMessageId: string }> = []
+  ): void {
+    const aggregate = this.topicAggregates.get(topicId) ?? this.activeStreams.get(topicId)?.aggregate
+    if (!aggregate || !receipt.reservedAttemptIds?.length) return
+    let durableErrorWritten = true
+    const attemptControlRevisions: number[] = []
+    aggregate.runCommand(() => {
+      let terminalError = error
+      try {
+        persist()
+      } catch (persistenceError) {
+        durableErrorWritten = false
+        terminalError = serializeError(persistenceError)
+        logger.error('Failed to persist dispatch reservation failure', { topicId, persistenceError })
+      }
+      for (const attemptId of receipt.reservedAttemptIds ?? []) {
+        aggregate.transitionAttempt(attemptId, {
+          type: 'reservation-failed',
+          error: terminalError,
+          durableErrorWritten
+        })
+        attemptControlRevisions.push(aggregate.controlRevision)
+      }
+    })
+
+    if (!durableErrorWritten) {
+      this.enqueueReservationPersistenceRecovery(receipt, topicId, error, persist, attempts)
+      return
+    }
+    void this.publishDispatchReservationFailure(receipt, topicId, error, attempts, attemptControlRevisions)
+  }
+
+  /** Retry every fail-closed terminal write. Production calls this from a lifecycle-scoped interval;
+   *  it remains public so recovery can also be triggered explicitly after storage health returns. */
+  async retryBlockedPersistence(): Promise<void> {
+    if (this.isShuttingDown || this.isWriteQuiesced) return
+
+    const retries: Promise<void>[] = []
+    for (const [key, recovery] of this.blockedPersistenceRecoveries) {
+      if (this.activePersistenceRecoveryKeys.has(key)) continue
+      this.activePersistenceRecoveryKeys.add(key)
+
+      const retry = (async () => {
+        try {
+          const recovered = await recovery.retry()
+          if (recovered && this.blockedPersistenceRecoveries.get(key) === recovery) {
+            this.blockedPersistenceRecoveries.delete(key)
+          }
+        } catch (recoveryError) {
+          logger.error('Blocked topic persistence recovery threw', {
+            topicId: recovery.topicId,
+            recoveryError
+          })
+        } finally {
+          this.activePersistenceRecoveryKeys.delete(key)
+        }
+      })()
+      this.inFlightPersistenceRecoveries.set(retry, `persistence-recovery:${recovery.topicId}`)
+      retries.push(retry)
+    }
+    await Promise.allSettled(retries)
+    for (const retry of retries) this.inFlightPersistenceRecoveries.delete(retry)
+  }
+
+  /**
+   * Stop during a blocked terminal write: give each of the topic's deferred writes one
+   * immediate chance (storage may already be back — then the ORIGINAL outcome lands), and
+   * abandon the ones that still fail so the user is not held hostage by a dead database.
+   * Shutdown keeps the old semantics (recoveries dropped, boot reconcile settles the rows).
+   */
+  private async abandonBlockedPersistence(topicId: string, reason: string): Promise<void> {
+    if (this.isShuttingDown || this.isWriteQuiesced) return
+    const keys = [...this.blockedPersistenceRecoveries]
+      .filter(([, recovery]) => recovery.topicId === topicId)
+      .map(([key]) => key)
+    if (keys.length === 0) return
+    logger.warn('Stop while terminal persistence is blocked — retrying once, then abandoning', {
+      topicId,
+      reason,
+      keys
+    })
+
+    for (const key of keys) {
+      // Serialize with the interval retry: abandoning while a write for the same key is in
+      // flight could publish an error terminal for a write that actually committed.
+      while (this.activePersistenceRecoveryKeys.has(key)) {
+        await Promise.allSettled([...this.inFlightPersistenceRecoveries.keys()])
+      }
+      const recovery = this.blockedPersistenceRecoveries.get(key)
+      if (!recovery) continue
+
+      this.activePersistenceRecoveryKeys.add(key)
+      const run = (async () => {
+        try {
+          const recovered = await recovery.retry()
+          if (!recovered) await recovery.abandon()
+          if (this.blockedPersistenceRecoveries.get(key) === recovery) {
+            this.blockedPersistenceRecoveries.delete(key)
+          }
+        } catch (abandonError) {
+          logger.error('Abandoning blocked persistence failed', { topicId, key, abandonError })
+        } finally {
+          this.activePersistenceRecoveryKeys.delete(key)
+        }
+      })()
+      this.inFlightPersistenceRecoveries.set(run, `persistence-recovery:${topicId}`)
+      await run
+      this.inFlightPersistenceRecoveries.delete(run)
+    }
+  }
+
+  private enqueueReservationPersistenceRecovery(
+    receipt: DispatchCommandReceipt,
+    topicId: string,
+    notificationError: SerializedError,
+    persist: () => void,
+    attempts: ReadonlyArray<{ modelId: UniqueModelId; anchorMessageId: string }>
+  ): void {
+    const attemptIds = receipt.reservedAttemptIds ?? []
+    const key = `reservation:${attemptIds.join(',')}`
+    this.blockedPersistenceRecoveries.set(key, {
+      topicId,
+      retry: async () => {
+        const aggregate = this.topicAggregates.get(topicId) ?? this.activeStreams.get(topicId)?.aggregate
+        if (!aggregate) return true
+        const blockedAttemptIds = attemptIds.filter(
+          (attemptId) => aggregate.attemptState(attemptId)?.phase === 'persistence-blocked'
+        )
+        if (blockedAttemptIds.length === 0) return true
+
+        try {
+          persist()
+        } catch (persistenceError) {
+          const serializedError = serializeError(persistenceError)
+          for (const attemptId of blockedAttemptIds) {
+            aggregate.transitionAttempt(attemptId, {
+              type: 'persist-failed',
+              error: serializedError,
+              durableErrorWritten: false
+            })
+          }
+          logger.error('Dispatch reservation persistence recovery failed', { topicId, persistenceError })
+          return false
+        }
+
+        const attemptControlRevisions: number[] = []
+        for (const attemptId of attemptIds) {
+          if (aggregate.attemptState(attemptId)?.phase === 'persistence-blocked') {
+            aggregate.transitionAttempt(attemptId, { type: 'persisted' })
+          }
+          attemptControlRevisions.push(aggregate.controlRevision)
+        }
+        await this.publishDispatchReservationFailure(
+          receipt,
+          topicId,
+          notificationError,
+          attempts,
+          attemptControlRevisions
+        )
+        return true
+      },
+      abandon: async () => {
+        const aggregate = this.topicAggregates.get(topicId) ?? this.activeStreams.get(topicId)?.aggregate
+        if (!aggregate) return
+        const attemptControlRevisions: number[] = []
+        let abandoned = false
+        for (const attemptId of attemptIds) {
+          if (aggregate.attemptState(attemptId)?.phase === 'persistence-blocked') {
+            aggregate.transitionAttempt(attemptId, { type: 'abandon' })
+            abandoned = true
+          }
+          attemptControlRevisions.push(aggregate.controlRevision)
+        }
+        if (!abandoned) return
+        await this.publishDispatchReservationFailure(
+          receipt,
+          topicId,
+          notificationError,
+          attempts,
+          attemptControlRevisions
+        )
+      }
+    })
+  }
+
+  private async publishDispatchReservationFailure(
+    receipt: DispatchCommandReceipt,
+    topicId: string,
+    error: SerializedError,
+    attempts: ReadonlyArray<{ modelId: UniqueModelId; anchorMessageId: string }>,
+    attemptControlRevisions: readonly number[]
+  ): Promise<void> {
+    const aggregate = this.topicAggregates.get(topicId) ?? this.activeStreams.get(topicId)?.aggregate
+    if (!aggregate) return
+    const stream = this.activeStreams.get(topicId)
+    if (stream) {
+      const topicQuiescent = aggregate.isQuiescent()
+      const topicControlRevision = topicQuiescent ? aggregate.issueControlRevision() : undefined
+      stream.status = aggregate.status()
+      for (const [index, attemptId] of (receipt.reservedAttemptIds ?? []).entries()) {
+        const identity = attempts[index]
+        const result: StreamErrorResult = {
+          error,
+          status: 'error',
+          modelId: identity?.modelId,
+          attemptId,
+          anchorMessageId: identity?.anchorMessageId,
+          cycleId: aggregate.cycleId,
+          controlRevision: attemptControlRevisions[index],
+          topicControlRevision,
+          ...(topicQuiescent && index === (receipt.reservedAttemptIds?.length ?? 0) - 1
+            ? { topicAttemptWatermark: aggregate.attemptWatermark(), isTopicDone: true }
+            : { isTopicDone: false })
+        }
+        await this.dispatchToListeners(stream, 'onError', (listener) => listener.onError(result))
+        if (result.isTopicDone) await this.dispatchCleanupPorts(stream, result)
+      }
+      if (topicQuiescent) this.runTerminalLifecycle(stream)
+    } else if (!stream && aggregate.isQuiescent()) {
+      aggregate.evict()
+      this.topicAggregates.delete(topicId)
+    }
+  }
+
   admitLiveExecutionChange(topicId: string, intent: LiveExecutionChangeIntent): LiveExecutionChangeAdmission {
     const stream = this.activeStreams.get(topicId)
-    const isLive = Boolean(stream && isLiveStatus(stream.status))
+    const isLive = isStreamExecuting(stream)
+    const hasReservedAttempt = !stream && this.topicAggregates.get(topicId)?.hasUnsettledAttempts() === true
+    const hasBlockedAttempt =
+      (stream?.aggregate ?? this.topicAggregates.get(topicId))?.hasPersistenceBlockedAttempts() === true
 
     if (intent.mode === 'start') {
-      if (isLive && intent.modelCount > 0) {
+      if ((isLive || hasReservedAttempt || hasBlockedAttempt) && intent.modelCount > 0) {
         throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TOPIC_BUSY)
       }
       return { mode: 'start-new' }
@@ -610,6 +1031,7 @@ export class AiStreamManager extends BaseService {
     if (!isPersistedReplyGroupAnchor(targetMessageId, topicId, intent.parentAnchorId, intent.siblingsGroupId)) {
       throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
     }
+    if (hasReservedAttempt || hasBlockedAttempt) throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TOPIC_BUSY)
     if (!stream || !isLive) return { mode: 'start-new' }
 
     if (intent.mode === 'append') {
@@ -653,7 +1075,7 @@ export class AiStreamManager extends BaseService {
       }
       throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
     }
-    if (execution.status === 'streaming') {
+    if (isAttemptRunning(execution.attempt.state)) {
       throw new AiStreamAdmissionError(aiStreamAdmissionReasons.EXECUTION_NOT_READY)
     }
     return { mode: 'replace-live' }
@@ -666,6 +1088,11 @@ export class AiStreamManager extends BaseService {
    * Multi-model is detected from `models.length > 1`.
    */
   send(input: SendInput): SendResult {
+    if (input.receipt?.reservedAttemptIds && input.receipt.reservedAttemptIds.length !== input.models.length) {
+      throw new Error(
+        `Dispatch reserved ${input.receipt.reservedAttemptIds.length} attempts for ${input.models.length} models (topicId=${input.topicId})`
+      )
+    }
     const inputModelIds = new Set<UniqueModelId>()
     for (const { modelId } of input.models) {
       if (inputModelIds.has(modelId)) {
@@ -675,9 +1102,23 @@ export class AiStreamManager extends BaseService {
     }
 
     const existing = this.activeStreams.get(input.topicId)
+    if (existing?.aggregate.hasPersistenceBlockedAttempts() && input.models.length > 0) {
+      throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TOPIC_BUSY)
+    }
+    const reservedAttemptIds = input.receipt?.reservedAttemptIds
+    const reservedAggregate = !existing ? this.topicAggregates.get(input.topicId) : undefined
+    const reservedAbortReason =
+      reservedAggregate && reservedAttemptIds
+        ? reservedAggregate.consumeReservedAttemptAbort(reservedAttemptIds)
+        : undefined
+    if (reservedAbortReason !== undefined && reservedAggregate) {
+      return this.settleAbortedReservation(input, reservedAggregate, reservedAbortReason)
+    }
     const liveExecutionChange = input.liveExecutionChange
+    const committedLiveExecutionChange =
+      input.receipt?.admission.mode === 'append-live' || input.receipt?.admission.mode === 'replace-live'
 
-    if (existing && isLiveStatus(existing.status) && liveExecutionChange) {
+    if (existing && liveExecutionChange && (isStreamExecuting(existing) || committedLiveExecutionChange)) {
       if (input.models.length !== 1) {
         throw new AiStreamAdmissionError(aiStreamAdmissionReasons.SINGLE_MODEL_REQUIRED)
       }
@@ -705,16 +1146,19 @@ export class AiStreamManager extends BaseService {
           siblingsGroupId: liveExecutionChange.siblingsGroupId
         }
       }
-      this.admitLiveExecutionChange(input.topicId, admissionIntent)
+      if (!input.receipt) this.admitLiveExecutionChange(input.topicId, admissionIntent)
       const hasLiveSibling = [...existing.executions.entries()].some(
-        ([modelId, execution]) => modelId !== model.modelId && execution.status === 'streaming'
+        ([modelId, execution]) => modelId !== model.modelId && isAttemptRunning(execution.attempt.state)
       )
 
       if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer)
       existing.cleanupTimer = undefined
       existing.expiresAt = undefined
       for (const listener of input.listeners) existing.listeners.set(listener.id, listener)
+      for (const port of input.persistencePorts ?? []) existing.persistencePorts.set(port.id, port)
+      for (const port of input.cleanupPorts ?? []) existing.cleanupPorts.set(port.id, port)
       const nextExecution = this.createAndLaunchExecution(
+        existing.aggregate,
         input.topicId,
         model.modelId,
         model.request,
@@ -722,13 +1166,16 @@ export class AiStreamManager extends BaseService {
         model.runtimeTimingSeed,
         model.seedFromEmpty,
         model.rootSpan,
-        model.abortController
+        model.abortController,
+        input.receipt?.reservedAttemptIds?.[0]
       )
       // Replacing an existing key preserves its insertion position; appending a new key places the
       // new model last. Both cases keep the visual multi-model order stable.
       existing.executions.set(model.modelId, nextExecution)
+      if (previous && isAttemptSettled(previous.attempt.state)) existing.aggregate.forgetAttempt(previous.attemptId)
       existing.isMultiModel = existing.executions.size > 1
-      existing.status = hasLiveSibling ? 'streaming' : 'pending'
+      existing.aggregate.activate()
+      existing.status = hasLiveSibling ? this.computeTopicStatus(existing) : 'pending'
       existing.lifecycle.onActiveExecutionsChanged(existing)
       return {
         mode: 'started',
@@ -736,7 +1183,43 @@ export class AiStreamManager extends BaseService {
       }
     }
 
-    if (existing && isLiveStatus(existing.status)) {
+    const dispatchingContinuationId = existing?.aggregate.dispatchingContinuationId()
+    const resumesApproval = input.receipt?.intent.kind === 'continue-conversation'
+    if (existing && (dispatchingContinuationId || resumesApproval) && input.models.length > 0) {
+      if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer)
+      for (const listener of input.listeners) existing.listeners.set(listener.id, listener)
+      existing.persistencePorts = new Map((input.persistencePorts ?? []).map((port) => [port.id, port]))
+      existing.cleanupPorts = new Map((input.cleanupPorts ?? []).map((port) => [port.id, port]))
+      for (const execution of existing.executions.values()) {
+        if (isAttemptSettled(execution.attempt.state)) existing.aggregate.forgetAttempt(execution.attemptId)
+      }
+      existing.executions = new Map(
+        input.models.map(({ modelId, request, runtimeTimingSeed, seedFromEmpty, rootSpan, abortController }, index) => {
+          const execution = this.createAndLaunchExecution(
+            existing.aggregate,
+            input.topicId,
+            modelId,
+            request,
+            input.siblingsGroupId,
+            runtimeTimingSeed,
+            seedFromEmpty,
+            rootSpan,
+            abortController,
+            input.receipt?.reservedAttemptIds?.[index]
+          )
+          return [modelId, execution]
+        })
+      )
+      existing.isMultiModel = existing.executions.size > 1
+      existing.aggregate.activate()
+      existing.status = 'pending'
+      existing.cleanupTimer = undefined
+      existing.expiresAt = undefined
+      existing.lifecycle.onActiveExecutionsChanged(existing)
+      return { mode: 'started', activeExecutions: [...existing.executions.values()].map(toActiveExecution) }
+    }
+
+    if (existing && isStreamExecuting(existing)) {
       // Live topic → inject: a chat steer (busy submit) or an agent-session follow-up was already
       // persisted/enqueued by its provider; just attach the new subscriber to the running stream
       // (those legitimate producers reach here with `models.length === 0`).
@@ -748,13 +1231,14 @@ export class AiStreamManager extends BaseService {
       // so this throw is atomic w.r.t. the racing submit, and the caller (the approval handler) resolves
       // through its result shape, leaving the card actionable for a retry once the live turn settles.
       if (input.models.length > 0) {
+        if (input.receipt) throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TOPIC_BUSY)
         this.admitLiveExecutionChange(input.topicId, { mode: 'start', modelCount: input.models.length })
       }
       for (const listener of input.listeners) this.addListener(input.topicId, listener)
       return {
         mode: 'injected',
         activeExecutions: [...existing.executions.values()]
-          .filter((exec) => exec.status === 'streaming')
+          .filter((exec) => isAttemptRunning(exec.attempt.state))
           .map(toActiveExecution)
       }
     }
@@ -780,10 +1264,15 @@ export class AiStreamManager extends BaseService {
     if (existing) this.evictStream(input.topicId)
 
     const isMultiModel = input.models.length > 1
+    const aggregate = this.topicAggregates.get(input.topicId) ?? this.getOrCreateTopicAggregate(input.topicId)
     const executions = new Map<UniqueModelId, StreamExecution>()
 
-    for (const { modelId, request, runtimeTimingSeed, seedFromEmpty, rootSpan, abortController } of input.models) {
+    for (const [
+      index,
+      { modelId, request, runtimeTimingSeed, seedFromEmpty, rootSpan, abortController }
+    ] of input.models.entries()) {
       const exec = this.createAndLaunchExecution(
+        aggregate,
         input.topicId,
         modelId,
         request,
@@ -791,17 +1280,18 @@ export class AiStreamManager extends BaseService {
         runtimeTimingSeed,
         seedFromEmpty,
         rootSpan,
-        abortController
+        abortController,
+        input.receipt?.reservedAttemptIds?.[index]
       )
       executions.set(modelId, exec)
     }
 
     const stream: ActiveStream = {
       topicId: input.topicId,
-      // Surfaced into the topic status snapshot for per-window turn de-dup. Not yet read by any
-      // consumer on any branch — the renderer reader lands in the renderer split (keep it).
-      turnId: `${Date.now()}:${++this.nextStreamTurnSequence}`,
+      aggregate,
       executions,
+      persistencePorts: new Map((input.persistencePorts ?? []).map((port) => [port.id, port])),
+      cleanupPorts: new Map((input.cleanupPorts ?? []).map((port) => [port.id, port])),
       listeners: new Map(input.listeners.map((l) => [l.id, l])),
       // `pending` → `streaming` on first chunk.
       status: 'pending',
@@ -813,7 +1303,15 @@ export class AiStreamManager extends BaseService {
     stream.lifecycle.onCreated(stream)
 
     if ([...executions.values()].every((exec) => exec.abortController.signal.aborted)) {
-      stream.status = 'aborted'
+      for (const exec of executions.values()) {
+        if (isAttemptRunning(exec.attempt.state)) {
+          this.transitionAttempt(stream.aggregate, exec, {
+            type: 'abort',
+            reason: String(exec.abortController.signal.reason ?? 'aborted')
+          })
+        }
+      }
+      stream.status = this.computeTopicStatus(stream)
     }
 
     return {
@@ -835,6 +1333,8 @@ export class AiStreamManager extends BaseService {
     prompt?: string
     messages?: CherryUIMessage[]
     listener: StreamListener | StreamListener[]
+    persistencePorts?: StreamPersistencePort[]
+    cleanupPorts?: StreamCleanupPort[]
     /** Per-request overrides (sampling/tools/providerOptions) for assistant-less callers (API gateway). */
     callOverrides?: CallOverrides
     /** Which layer owns history shaping; omitted means Cherry-managed. */
@@ -863,36 +1363,47 @@ export class AiStreamManager extends BaseService {
       ...(input.usageContext ? { usageContext: input.usageContext } : {}),
       ...(input.idleTimeoutMs !== undefined ? { requestOptions: { timeout: input.idleTimeoutMs } } : {})
     }
-    return this.send({
-      topicId: input.streamId,
-      models: [{ modelId: input.uniqueModelId, request }],
-      listeners: Array.isArray(input.listener) ? input.listener : [input.listener],
-      lifecycle: promptStreamLifecycle
-    })
+    return this.commitDispatchCommand(input.streamId, { kind: 'prompt' }, (receipt) =>
+      this.send({
+        topicId: input.streamId,
+        models: [{ modelId: input.uniqueModelId, request }],
+        listeners: Array.isArray(input.listener) ? input.listener : [input.listener],
+        persistencePorts: input.persistencePorts,
+        cleanupPorts: input.cleanupPorts,
+        lifecycle: promptStreamLifecycle,
+        receipt
+      })
+    )
   }
 
   startRuntimeTurn(input: StartRuntimeTurnInput): SendResult {
-    const existing = this.activeStreams.get(input.topicId)
-    const carriedListeners = existing
-      ? [...existing.listeners.values()].filter(
-          (listener) => !listener.id.startsWith('persistence:') && !listener.id.startsWith('agent-runtime:')
-        )
-      : []
+    return this.commitDispatchCommand(input.topicId, { kind: 'runtime-turn' }, (receipt) => {
+      const existing = this.activeStreams.get(input.topicId)
+      const continuationId = existing?.aggregate.dispatchingContinuationId()
+      const carriedListeners = existing
+        ? [...existing.listeners.values()].filter((listener) => !listener.id.startsWith('agent-runtime:'))
+        : []
 
-    if (existing) this.evictStream(input.topicId)
+      if (existing && !continuationId) this.evictStream(input.topicId)
 
-    return this.send({
-      topicId: input.topicId,
-      models: [
-        {
-          modelId: input.modelId,
-          request: input.request,
-          runtimeTimingSeed: input.runtimeTimingSeed,
-          rootSpan: input.rootSpan,
-          abortController: input.abortController
-        }
-      ],
-      listeners: [...carriedListeners, ...input.listeners]
+      const result = this.send({
+        topicId: input.topicId,
+        models: [
+          {
+            modelId: input.modelId,
+            request: input.request,
+            runtimeTimingSeed: input.runtimeTimingSeed,
+            rootSpan: input.rootSpan,
+            abortController: input.abortController
+          }
+        ],
+        listeners: [...carriedListeners, ...input.listeners],
+        persistencePorts: input.persistencePorts,
+        cleanupPorts: input.cleanupPorts,
+        receipt
+      })
+      if (continuationId) existing?.aggregate.finishContinuation(continuationId, 'consumed')
+      return result
     })
   }
 
@@ -903,13 +1414,13 @@ export class AiStreamManager extends BaseService {
    */
   async suspendUnadmittedRuntimeTurn(topicId: string): Promise<void> {
     const stream = this.activeStreams.get(topicId)
-    if (!stream || !isLiveStatus(stream.status)) return
+    if (!stream || !isStreamExecuting(stream)) return
 
     for (const id of stream.listeners.keys()) {
-      if (id.startsWith('persistence:') || id.startsWith('agent-runtime:')) {
-        stream.listeners.delete(id)
-      }
+      if (id.startsWith('agent-runtime:')) stream.listeners.delete(id)
     }
+    stream.persistencePorts.clear()
+    stream.cleanupPorts.clear()
 
     await Promise.allSettled([...stream.executions.values()].map((execution) => execution.loopPromise))
   }
@@ -920,71 +1431,44 @@ export class AiStreamManager extends BaseService {
    * preparation.
    */
   hasLiveStream(topicId: string): boolean {
-    const stream = this.activeStreams.get(topicId)
-    return Boolean(stream && isLiveStatus(stream.status))
+    return isStreamExecuting(this.activeStreams.get(topicId))
   }
 
-  /**
-   * Wait until a failed execution has finished notifying/persisting its terminal event, then decide
-   * whether a retry can replace that exact slot or should start a fresh one-model stream because the
-   * sibling turn finished in the meantime. Called under the topic dispatch lock.
-   */
-  async awaitExecutionRetry(
-    topicId: string,
-    modelId: UniqueModelId,
-    anchorMessageId: string,
-    parentAnchorId: string,
-    compatibleSiblingsGroupId?: number
-  ): Promise<LiveExecutionChangeAdmission> {
-    const intent = {
-      mode: 'replace' as const,
-      modelId,
-      anchorMessageId,
-      parentAnchorId,
-      siblingsGroupId: compatibleSiblingsGroupId
-    }
-    const admission = this.admitLiveExecutionChange(topicId, intent)
-    if (admission.mode !== 'replace-live') return admission
+  /** Wait for the displaced attempt's terminal persistence, then decide again
+   * against the latest topic state inside a synchronous command. */
+  async awaitDispatchCommandReceipt(topicId: string, intent: StreamIntent): Promise<DispatchCommandReceipt> {
+    const initial = this.commitDispatchCommand(topicId, intent, (receipt) => receipt)
+    if (intent.kind !== 'replace-live' || initial.admission.mode !== 'replace-live') return initial
 
-    const execution = this.activeStreams.get(topicId)?.executions.get(modelId)
+    const execution = this.activeStreams.get(topicId)?.executions.get(intent.change.modelId)
     if (!execution) throw new AiStreamAdmissionError(aiStreamAdmissionReasons.EXECUTION_CHANGED)
 
-    // Do not reset the row or replace the listener id until the old loop has completed every
-    // terminal listener.
+    // Do not reserve/reset the row or replace listener identity until every
+    // terminal persistence listener on the displaced attempt has completed.
     await execution.loopPromise
-
-    const current = this.activeStreams.get(topicId)
-    if (!current) return { mode: 'start-new' }
-    const currentExecution = current.executions.get(modelId)
-    if (!currentExecution || currentExecution !== execution || currentExecution.anchorMessageId !== anchorMessageId) {
-      if (isLiveStatus(current.status)) {
-        throw new AiStreamAdmissionError(aiStreamAdmissionReasons.EXECUTION_CHANGED)
-      }
-      return { mode: 'start-new' }
-    }
-    return this.admitLiveExecutionChange(topicId, intent)
+    return this.commitDispatchCommand(topicId, intent, (receipt) => receipt)
   }
 
   /** Whether any chat or agent turn is still able to write persisted stream state. */
   hasLiveStreams(): boolean {
     for (const stream of this.activeStreams.values()) {
-      if (isLiveStatus(stream.status)) return true
+      if (isStreamExecuting(stream)) return true
     }
     return false
   }
 
   pauseRuntimeTurn(topicId: string, reason: string): boolean {
     const stream = this.activeStreams.get(topicId)
-    if (!stream || !isLiveStatus(stream.status)) return false
+    if (!stream || !isStreamExecuting(stream)) return false
 
     logger.info('Pausing runtime stream turn', { topicId, reason })
     for (const exec of stream.executions.values()) {
-      if (exec.status === 'streaming') {
-        exec.status = 'aborted'
+      if (isAttemptRunning(exec.attempt.state)) {
+        this.transitionAttempt(stream.aggregate, exec, { type: 'abort', reason })
         exec.abortController.abort(reason)
       }
     }
-    stream.status = 'aborted'
+    stream.status = this.computeTopicStatus(stream)
     return true
   }
 
@@ -1008,30 +1492,25 @@ export class AiStreamManager extends BaseService {
     reasoningEffort?: ReasoningEffortOption,
     fastMode?: boolean
   ): void {
-    // The turn may have settled between `prepareDispatch` and here (the loop's terminal hooks don't
-    // hold the dispatch lock), so no hook would fire to chain this steer. Decide from the single
-    // authority — the resolved `status` on the still-in-grace stream — not a separate shadow flag:
-    //   • live              → queue; it yields at a step boundary and `onExecutionDone` chains it.
-    //   • done / no stream  → queue + start the continuation now (the inter-turn drain race; an idle
-    //                         topic with no stream is just a fresh turn).
-    //   • awaiting-approval → queue but DON'T start; the continuation the user's Approve dispatches
-    //                         drains it once that turn completes.
-    //   • aborted / error   → drop; the persisted user row stays for the user to resend.
-    const status = this.activeStreams.get(topicId)?.status
-    if (status && isLiveStatus(status)) {
-      this.appendPendingSteer(topicId, userMessageId, reasoningEffort, fastMode)
-      return
-    }
-    if (status === 'aborted' || status === 'error') {
-      logger.warn('Steer landed after a non-clean terminal — dropping (row stays resendable)', {
+    // Runtime completion and durable completion are distinct. A finalizing clean turn queues the
+    // steer until persistence settles; a finalizing abort/error rejects it immediately; only a
+    // durably quiescent clean turn may launch the continuation here.
+    const stream = this.activeStreams.get(topicId)
+    const runtimeOutcome = stream?.aggregate.runtimeOutcome()
+    if (runtimeOutcome === 'aborted' || runtimeOutcome === 'error') {
+      logger.warn('Steer landed after a non-clean runtime terminal — dropping (row stays resendable)', {
         topicId,
         userMessageId,
-        terminal: status
+        terminal: runtimeOutcome
       })
       return
     }
+    if (stream && !stream.aggregate.isQuiescent()) {
+      this.appendPendingSteer(topicId, userMessageId, reasoningEffort, fastMode)
+      return
+    }
     this.appendPendingSteer(topicId, userMessageId, reasoningEffort, fastMode)
-    if (status !== 'awaiting-approval') this.scheduleNextChatTurn(topicId)
+    this.scheduleNextChatTurn(topicId)
   }
 
   private appendPendingSteer(
@@ -1041,9 +1520,10 @@ export class AiStreamManager extends BaseService {
     fastMode?: boolean
   ): void {
     const queue = this.pendingSteers.get(topicId)
-    const item = { userMessageId, reasoningEffort, fastMode: fastMode === true }
+    const item = { continuationId: randomUUID(), userMessageId, reasoningEffort, fastMode: fastMode === true }
     if (queue) queue.push(item)
     else this.pendingSteers.set(topicId, [item])
+    this.activeStreams.get(topicId)?.aggregate.queueContinuation(item.continuationId)
   }
 
   // ── Public: listener management ───────────────────────────────────
@@ -1058,7 +1538,14 @@ export class AiStreamManager extends BaseService {
     // execution's buffer (acceptable: the Renderer demuxes by executionId + anchor).
     for (const exec of stream.executions.values()) {
       for (const chunk of exec.buffer) {
-        listener.onChunk(chunk.chunk, chunk.executionId, chunk.anchorMessageId, chunk.attemptId)
+        // Forward the buffered protocol metadata — without it WebContentsListener emits only
+        // legacy events and a v2-subscribed renderer drops the replayed chunk.
+        const { cycleId, chunkSeq, throughChunkSeq } = chunk
+        const metadata =
+          cycleId !== undefined && chunkSeq !== undefined && throughChunkSeq !== undefined
+            ? { cycleId, chunkSeq, throughChunkSeq }
+            : undefined
+        listener.onChunk(chunk.chunk, chunk.executionId, chunk.anchorMessageId, chunk.attemptId, metadata)
       }
     }
     return true
@@ -1080,17 +1567,21 @@ export class AiStreamManager extends BaseService {
     let changed = false
     let pendingApprovalFlipped = false
     for (const exec of stream.executions.values()) {
-      const pendingApprovals = exec.pendingApprovalToolCallIds
-      if (!pendingApprovals?.delete(toolCallId)) continue
+      const pendingApprovals = exec.attempt.pendingApprovalToolCallIds
+      if (!pendingApprovals.has(toolCallId)) continue
+      stream.aggregate.setApprovalPending(exec.attemptId, toolCallId, false)
       exec.runtimeTiming.finishApproval({ toolCallId })
       changed = true
       if (approved) {
         // AI SDK has no UI-stream approval-response chunk. Replaying the input advances the part
         // and lets a parallel batch surface its next approval before the tools execute.
         const inputChunk = findBufferedToolInput(exec, toolCallId)
-        if (inputChunk) this.onChunk(topicId, exec.modelId, inputChunk, exec)
+        if (inputChunk) this.onChunk(topicId, exec.modelId, inputChunk, exec.attemptId)
       }
-      if (pendingApprovals.size === 0) pendingApprovalFlipped = true
+      if (pendingApprovals.size === 0) {
+        this.transitionAttempt(stream.aggregate, exec, { type: 'approval-changed', pending: false })
+        pendingApprovalFlipped = true
+      }
     }
     if (pendingApprovalFlipped && isLiveStatus(stream.status)) stream.lifecycle.onApprovalPendingChanged(stream)
     return changed
@@ -1107,28 +1598,125 @@ export class AiStreamManager extends BaseService {
     return true
   }
 
+  private transitionAttempt(aggregate: TopicStreamAggregate, exec: StreamExecution, event: AttemptEvent): boolean {
+    const state = aggregate.attemptState(exec.attemptId) ?? exec.attempt.state
+    const result = aggregate.transitionAttempt(exec.attemptId, event)
+    if (!result.ok) {
+      logger.warn('Ignored attempt event', {
+        attemptId: exec.attemptId,
+        phase: state.phase,
+        event: event.type,
+        kind: result.kind
+      })
+      return false
+    }
+    return true
+  }
+
+  private executionForAttempt(
+    stream: ActiveStream,
+    modelId: UniqueModelId,
+    attemptId: AttemptId | undefined,
+    event: AttemptEvent['type']
+  ): StreamExecution | undefined {
+    const current = stream.executions.get(modelId)
+    if (attemptId === undefined || current?.attemptId === attemptId) return current
+
+    const state = stream.aggregate.attemptState(attemptId)
+    logger.warn('Ignored stale attempt callback', {
+      topicId: stream.topicId,
+      modelId,
+      attemptId,
+      currentAttemptId: current?.attemptId,
+      phase: state?.phase,
+      event
+    })
+    return undefined
+  }
+
   // ── Public: abort ─────────────────────────────────────────────────
 
   /** Abort all executions in a topic. */
   abort(topicId: string, reason: string): void {
+    // Stop is the explicit escape from a blocked terminal write: one immediate retry, then abandon.
+    // Fire-and-forget like the rest of abort — the terminal lands asynchronously.
+    void this.abandonBlockedPersistence(topicId, reason)
+    // Runtime cancellation runs before stream classification because it also owns the inter-turn gap.
+    const runtimeAbort = isAgentSessionTopic(topicId)
+      ? application.get('AgentSessionRuntimeService').abortPendingTurn(extractAgentSessionId(topicId), reason)
+      : undefined
     const stream = this.activeStreams.get(topicId)
-    if (!stream || !isLiveStatus(stream.status)) {
-      if (isAgentSessionTopic(topicId)) {
-        application.get('AgentSessionRuntimeService').abortPendingTurn(extractAgentSessionId(topicId), reason)
+    if (!stream) {
+      const aggregate = this.topicAggregates.get(topicId)
+      if (aggregate?.fenceReservedAttempts(reason)) {
+        logger.info('Fenced reserved stream attempts before launch', { topicId, reason })
+      }
+    }
+    const runtimeTerminalLeaseId =
+      stream && runtimeAbort?.terminalReady
+        ? this.holdTopicForRuntimeTerminal(stream, runtimeAbort.terminalReady, runtimeAbort.terminalOutcome)
+        : undefined
+    if (!stream || !isStreamExecuting(stream)) {
+      if (stream?.aggregate.hasBlockingContinuation()) {
+        if (runtimeTerminalLeaseId) return
+        if (!isAgentSessionTopic(topicId)) this.dropPendingSteers(topicId, 'aborted')
+        const continuationId = stream.aggregate.dispatchingContinuationId()
+        if (continuationId) stream.aggregate.terminateContinuation(continuationId, 'aborted')
+        stream.status = stream.aggregate.status()
+        if (stream.aggregate.isQuiescent()) void this.publishTopicQuiescence(stream, 'aborted')
       }
       return
     }
+    const runningExecutions = [...stream.executions.values()].filter((exec) => isAttemptRunning(exec.attempt.state))
+    if (runningExecutions.length === 0 && stream.aggregate.hasBlockingContinuation()) {
+      if (runtimeTerminalLeaseId) return
+      if (!isAgentSessionTopic(topicId)) this.dropPendingSteers(topicId, 'aborted')
+      const continuationId = stream.aggregate.dispatchingContinuationId()
+      if (continuationId) stream.aggregate.terminateContinuation(continuationId, 'aborted')
+      stream.status = stream.aggregate.status()
+      if (stream.aggregate.isQuiescent()) void this.publishTopicQuiescence(stream, 'aborted')
+      return
+    }
     logger.info('Aborting stream', { topicId, reason })
-    for (const exec of stream.executions.values()) {
-      if (exec.status === 'streaming') {
-        exec.status = 'aborted'
-        exec.abortController.abort(reason)
-      }
+    for (const exec of runningExecutions) {
+      this.transitionAttempt(stream.aggregate, exec, { type: 'abort', reason })
+      exec.abortController.abort(reason)
     }
     // Flip status to 'aborted' synchronously here, where Stop's fate is decided — `onExecutionPaused`
     // only runs after the loop settles asynchronously. A steer enqueue landing in that window reads
     // this 'aborted' off the in-grace stream and drops, instead of draining after Stop.
-    stream.status = 'aborted'
+    stream.status = this.computeTopicStatus(stream)
+  }
+
+  private holdTopicForRuntimeTerminal(
+    stream: ActiveStream,
+    terminalReady: Promise<void>,
+    terminalOutcome: { outcome: 'aborted' } | { outcome: 'error'; error?: SerializedError } = { outcome: 'aborted' }
+  ): string {
+    const existingContinuationId = stream.aggregate.dispatchingContinuationId()
+    const continuationId = existingContinuationId ?? `runtime-terminal:${crypto.randomUUID()}`
+    if (!existingContinuationId) {
+      stream.aggregate.queueContinuation(continuationId)
+      stream.aggregate.makeContinuationEligible(continuationId)
+      stream.aggregate.startContinuation(continuationId)
+    }
+    void terminalReady
+      .then(async () => {
+        if (this.activeStreams.get(stream.topicId) !== stream) return
+        if (!stream.aggregate.terminateContinuation(continuationId, terminalOutcome.outcome)) return
+        stream.status = stream.aggregate.status()
+        if (stream.aggregate.isQuiescent()) {
+          await this.publishTopicQuiescence(
+            stream,
+            terminalOutcome.outcome,
+            terminalOutcome.outcome === 'error' ? terminalOutcome.error : undefined
+          )
+        }
+      })
+      .catch((error) => {
+        logger.error('Runtime terminal barrier lease failed', { topicId: stream.topicId, error })
+      })
+    return continuationId
   }
 
   // ── Execution loop callbacks ──────────────────────────────────────
@@ -1136,42 +1724,38 @@ export class AiStreamManager extends BaseService {
   // tests invoke them directly to simulate chunk/done/error.
 
   /** Multi-model: chunks carry `sourceModelId` for renderer demux. */
-  onChunk(topicId: string, modelId: UniqueModelId, chunk: UIMessageChunk, expectedExecution?: StreamExecution): void {
+  onChunk(topicId: string, modelId: UniqueModelId, chunk: UIMessageChunk, attemptId?: AttemptId): void {
     const stream = this.activeStreams.get(topicId)
-    if (!stream || !isLiveStatus(stream.status)) return
+    if (!stream || !isStreamExecuting(stream)) return
 
-    const exec = stream.executions.get(modelId)
-    if (!exec || (expectedExecution && exec !== expectedExecution)) return
+    const exec = this.executionForAttempt(stream, modelId, attemptId, 'chunk')
+    if (!exec) return
+    if (!this.transitionAttempt(stream.aggregate, exec, { type: 'chunk', at: performance.now() })) return
 
     const sourceModelId = modelId
     const anchorMessageId = exec.anchorMessageId
-    const payload: StreamChunkPayload = {
-      topicId,
-      executionId: sourceModelId,
-      attemptId: exec.attemptId,
-      anchorMessageId,
-      chunk
-    }
-
     // Authoritative approval-lifecycle capture, keyed by toolCallId so a sibling tool's output never
-    // clears another tool's still-pending approval; `resolveTerminalStatus` reads the set's size.
-    const hadPendingApprovals = (exec.pendingApprovalToolCallIds?.size ?? 0) > 0
+    // clears another tool's still-pending approval; topic reduction reads the set's size.
+    const hadPendingApprovals = exec.attempt.pendingApprovalToolCallIds.size > 0
     if (chunk.type === 'tool-approval-request') {
-      ;(exec.pendingApprovalToolCallIds ??= new Set()).add(chunk.toolCallId)
+      stream.aggregate.setApprovalPending(exec.attemptId, chunk.toolCallId, true)
       exec.runtimeTiming.startApproval(chunk.approvalId, chunk.toolCallId, toolNameFromApprovalChunk(chunk))
     } else if (
       chunk.type === 'tool-output-available' ||
       chunk.type === 'tool-output-error' ||
       chunk.type === 'tool-output-denied'
     ) {
-      exec.pendingApprovalToolCallIds?.delete(chunk.toolCallId)
+      stream.aggregate.setApprovalPending(exec.attemptId, chunk.toolCallId, false)
       exec.runtimeTiming.finishApproval({ toolCallId: chunk.toolCallId })
     }
     // Broadcast payloads and consumers only care about "any pending?", so only
     // the empty↔non-empty flip warrants a rebroadcast — size changes within
     // parallel approvals would produce byte-identical payloads.
-    const hasPendingApprovals = (exec.pendingApprovalToolCallIds?.size ?? 0) > 0
+    const hasPendingApprovals = exec.attempt.pendingApprovalToolCallIds.size > 0
     const pendingApprovalFlipped = hadPendingApprovals !== hasPendingApprovals
+    if (pendingApprovalFlipped) {
+      this.transitionAttempt(stream.aggregate, exec, { type: 'approval-changed', pending: hasPendingApprovals })
+    }
 
     // First chunk promotes `pending` → `streaming`; that broadcast already
     // carries the anchors captured above, so only a mid-stream flip needs its
@@ -1194,18 +1778,38 @@ export class AiStreamManager extends BaseService {
     // and leave the replay unparseable for `readUIMessageStream`. Oversized
     // incoming deltas split first; ingest and attach share `maxDeltaBytes`.
     const bufferLimit = Math.max(1, this.config.maxBufferChunks)
-    for (const segment of splitDeltaPayload(payload, this.config.maxDeltaBytes)) {
+    const splitSegments = splitDeltaPayload(
+      { topicId, executionId: sourceModelId, attemptId: exec.attemptId, anchorMessageId, chunk },
+      this.config.maxDeltaBytes
+    )
+    let firstChunkSeq = 0
+    let throughChunkSeq = 0
+    for (const rawSegment of splitSegments) {
+      const chunkSeq = ++exec.nextChunkSeq
+      firstChunkSeq ||= chunkSeq
+      throughChunkSeq = chunkSeq
+      const segment: StreamChunkPayload = {
+        ...rawSegment,
+        cycleId: stream.aggregate.cycleId,
+        chunkSeq,
+        throughChunkSeq: chunkSeq
+      }
       const tail = exec.buffer.at(-1)
       const merged = tail ? mergeDeltaPayload(tail, segment, this.config.maxDeltaBytes) : undefined
       if (merged) {
         exec.buffer[exec.buffer.length - 1] = merged
       } else {
-        if (exec.buffer.length >= bufferLimit && !exec.pendingApprovalToolCallIds?.size) {
+        if (exec.buffer.length >= bufferLimit && !exec.attempt.pendingApprovalToolCallIds.size) {
           exec.buffer.shift()
           exec.droppedChunks += 1
         }
         exec.buffer.push(segment)
       }
+    }
+    const chunkMetadata: StreamChunkMetadata = {
+      cycleId: stream.aggregate.cycleId,
+      chunkSeq: firstChunkSeq,
+      throughChunkSeq
     }
     // Keeps stripped outputs resolvable until the message lands in SQLite. Bounded; an evicted
     // entry just falls through to the persisted copy.
@@ -1227,7 +1831,7 @@ export class AiStreamManager extends BaseService {
         continue
       }
       try {
-        listener.onChunk(chunk, sourceModelId, anchorMessageId, exec.attemptId)
+        listener.onChunk(chunk, sourceModelId, anchorMessageId, exec.attemptId, chunkMetadata)
       } catch (err) {
         logger.warn('Listener threw', { topicId, listenerId: id, event: 'onChunk', err })
       }
@@ -1241,61 +1845,78 @@ export class AiStreamManager extends BaseService {
   }
 
   /** Called when one execution finishes. Topic-level done only when ALL executions finished. */
-  async onExecutionDone(topicId: string, modelId: UniqueModelId, expectedExecution?: StreamExecution): Promise<void> {
+  async onExecutionDone(topicId: string, modelId: UniqueModelId, attemptId?: AttemptId): Promise<void> {
     const stream = this.activeStreams.get(topicId)
     if (!stream) return
 
-    const exec = stream.executions.get(modelId)
-    if (!exec || (expectedExecution && exec !== expectedExecution) || exec.status !== 'streaming') return
+    const exec = this.executionForAttempt(stream, modelId, attemptId, 'complete')
+    if (!exec) return
+    if (!this.transitionAttempt(stream.aggregate, exec, { type: 'complete' })) return
 
-    exec.status = 'done'
     exec.runtimeTiming.closeOpenToolSpans()
-    if ((exec.pendingApprovalToolCallIds?.size ?? 0) === 0) {
+    if (exec.attempt.pendingApprovalToolCallIds.size === 0) {
       exec.runtimeTiming.closeOpenSpans()
       exec.runtimeTiming.complete()
     }
     endRootSpan(exec, 'ok')
 
-    // Compute topic status first so listeners get isTopicDone
-    stream.status = this.resolveTerminalStatus(stream)
-    const topicDone = !isLiveStatus(stream.status)
+    // Finalizing broadcast: the attempt leaves activeExecutions immediately, while
+    // the topic status remains live until durable persistence has completed.
+    stream.lifecycle.onActiveExecutionsChanged(stream)
 
-    // Chain the next chat turn only on a CLEAN topic-done. Keying off the resolved status (not
-    // `topicDone`, which is also true for error/aborted/awaiting-approval) makes the decision
-    // independent of which execution settled last: a multi-model turn that resolved to 'error' never
-    // chains, in either settle order. An 'awaiting-approval' parked turn also doesn't chain — the
-    // steer stays queued for the continuation the user's Approve dispatches. Broadcast this exec's
-    // done with isTopicDone=false when chaining (the bubble finalises, the topic stays busy), skip the
-    // terminal lifecycle, and start the continuation with the carried renderer listeners.
-    // Agent sessions chain their own follow-ups (terminal listener -> markTurnTerminal -> startNextTurn):
-    // when the runtime will continue this topic, keep the stream alive so the next turn reaches the
-    // carried renderer listeners, but let the runtime drive the continuation.
-    const chatChaining = stream.status === 'done' && this.hasPendingSteer(topicId)
-    const agentChaining =
-      topicDone &&
-      !chatChaining &&
-      stream.status === 'done' &&
-      isAgentSessionTopic(topicId) &&
-      application.get('AgentSessionRuntimeService').willContinueTopic(topicId)
-    const chaining = chatChaining || agentChaining
+    const persistenceFailure = await this.broadcastExecutionDone(stream, exec, false, 'persistence')
+    this.transitionAttempt(
+      stream.aggregate,
+      exec,
+      persistenceFailure
+        ? {
+            type: 'persist-failed',
+            error: persistenceFailure.error,
+            durableErrorWritten: persistenceFailure.durableErrorWritten
+          }
+        : { type: 'persisted' }
+    )
+    const settledOutcomeStatus = stream.aggregate.runtimeOutcome()
+    const attemptsDurablySettled = stream.aggregate.areAttemptsDurablySettled()
+    if (attemptsDurablySettled && (settledOutcomeStatus === 'error' || settledOutcomeStatus === 'aborted')) {
+      this.dropPendingSteers(topicId, settledOutcomeStatus)
+    }
+    const continuation = this.planDurablySettledContinuation(stream, exec)
+    const topicQuiescent = stream.aggregate.isQuiescent()
+    stream.status = this.computeTopicStatus(stream)
+    if (!topicQuiescent && stream.status === 'awaiting-approval') {
+      stream.lifecycle.onApprovalPendingChanged(stream)
+    }
 
-    await this.broadcastExecutionDone(stream, exec, topicDone && !chaining)
+    if (this.deferBlockedExecutionPersistence(stream, exec, persistenceFailure)) return
+    if (persistenceFailure) {
+      exec.error = persistenceFailure.error
+      await this.broadcastExecutionError(stream, exec, persistenceFailure.error, topicQuiescent, 'settled')
+    } else {
+      await this.broadcastExecutionDone(stream, exec, topicQuiescent, 'settled')
+    }
 
-    if (chatChaining) this.scheduleNextChatTurn(topicId)
-    else if (topicDone && !chaining) {
+    if (continuation === 'chat') this.scheduleNextChatTurn(topicId)
+    else if (topicQuiescent) {
       // A sibling errored/aborted (this exec finished clean but the topic didn't): drop the queue,
       // matching onExecutionError/onExecutionPaused. A clean 'done' or an approval-park keeps it.
       if (stream.status === 'error' || stream.status === 'aborted') this.dropPendingSteers(topicId, stream.status)
       this.runTerminalLifecycle(stream)
+      // A steer enqueued during the persistence await saw the still-live status and queued without
+      // launching; the continuation plan predates it, so drain it here like a settled-enqueue would.
+      if (stream.status === 'done' && this.hasPendingSteer(topicId)) this.scheduleNextChatTurn(topicId)
     }
   }
 
-  async onExecutionPaused(topicId: string, modelId: UniqueModelId, expectedExecution?: StreamExecution): Promise<void> {
+  async onExecutionPaused(topicId: string, modelId: UniqueModelId, attemptId?: AttemptId): Promise<void> {
     const stream = this.activeStreams.get(topicId)
     if (!stream) return
 
-    const exec = stream.executions.get(modelId)
-    if (!exec || (expectedExecution && exec !== expectedExecution) || exec.status !== 'aborted') return
+    const exec = this.executionForAttempt(stream, modelId, attemptId, 'abort')
+    if (!exec) return
+    if (exec.attempt.state.phase !== 'finalizing' || exec.attempt.state.outcome.kind !== 'aborted') {
+      return
+    }
 
     // A turn torn down while a tool is still `approval-requested` (or any
     // in-flight tool) gets no `tool-output-*` to clear it. Clear the set so the
@@ -1303,26 +1924,49 @@ export class AiStreamManager extends BaseService {
     // status-cache anchor drops; the dangling tool part itself is terminalized
     // to `output-error` by `finalizeInterruptedParts` at every projection
     // (persistence already, re-attach below). Must run before
-    // `resolveTerminalStatus`.
-    const hadPendingApprovals = (exec.pendingApprovalToolCallIds?.size ?? 0) > 0
-    exec.pendingApprovalToolCallIds?.clear()
+    // topic reduction.
+    const hadPendingApprovals = stream.aggregate.clearApprovals(exec.attemptId)
     exec.runtimeTiming.closeOpenSpans()
     exec.runtimeTiming.complete()
 
     endRootSpan(exec, 'aborted')
-    stream.status = this.resolveTerminalStatus(stream)
-    const isTopicDone = !isLiveStatus(stream.status)
+    stream.lifecycle.onActiveExecutionsChanged(stream)
 
     // A live sibling keeps the topic out of the terminal broadcast below, so
     // the dropped approval anchor must reach the shared cache on its own.
-    if (hadPendingApprovals && !isTopicDone) stream.lifecycle.onApprovalPendingChanged(stream)
+    if (hadPendingApprovals) stream.lifecycle.onApprovalPendingChanged(stream)
 
-    await this.broadcastExecutionPaused(stream, exec, isTopicDone)
+    const persistenceFailure = await this.broadcastExecutionPaused(stream, exec, false, 'persistence')
+    this.transitionAttempt(
+      stream.aggregate,
+      exec,
+      persistenceFailure
+        ? {
+            type: 'persist-failed',
+            error: persistenceFailure.error,
+            durableErrorWritten: persistenceFailure.durableErrorWritten
+          }
+        : { type: 'persisted' }
+    )
+    if (stream.aggregate.areAttemptsDurablySettled()) {
+      this.dropPendingSteers(topicId, persistenceFailure ? 'error' : 'aborted')
+    }
+    this.planDurablySettledContinuation(stream, exec)
+    const topicQuiescent = stream.aggregate.isQuiescent()
+    stream.status = this.computeTopicStatus(stream)
 
-    if (isTopicDone) {
+    if (this.deferBlockedExecutionPersistence(stream, exec, persistenceFailure)) return
+    if (persistenceFailure) {
+      exec.error = persistenceFailure.error
+      await this.broadcastExecutionError(stream, exec, persistenceFailure.error, topicQuiescent, 'settled')
+    } else {
+      await this.broadcastExecutionPaused(stream, exec, topicQuiescent, 'settled')
+    }
+
+    if (topicQuiescent) {
       // Aborted (stop button / idle timeout), not a clean steer-yield — drop any queued steer
       // instead of chaining. Its persisted user row stays as a dangling message the user can resend.
-      this.dropPendingSteers(topicId, 'aborted')
+      this.dropPendingSteers(topicId, persistenceFailure ? 'error' : 'aborted')
       this.runTerminalLifecycle(stream)
     }
   }
@@ -1332,53 +1976,185 @@ export class AiStreamManager extends BaseService {
     topicId: string,
     modelId: UniqueModelId,
     error: SerializedError,
-    expectedExecution?: StreamExecution
+    attemptId?: AttemptId
   ): Promise<void> {
     const stream = this.activeStreams.get(topicId)
     if (!stream) return
 
-    const exec = stream.executions.get(modelId)
-    if (!exec || (expectedExecution && exec !== expectedExecution)) return
+    const exec = this.executionForAttempt(stream, modelId, attemptId, 'fail')
+    if (!exec) return
+    if (!this.transitionAttempt(stream.aggregate, exec, { type: 'fail', error })) return
 
-    exec.status = 'error'
     exec.error = error
     endRootSpan(exec, 'error', error)
 
     // Mirror of onExecutionPaused: clear the set so the status anchor drops;
     // the in-flight tool part is terminalized by `finalizeInterruptedParts`.
-    const hadPendingApprovals = (exec.pendingApprovalToolCallIds?.size ?? 0) > 0
-    exec.pendingApprovalToolCallIds?.clear()
+    const hadPendingApprovals = stream.aggregate.clearApprovals(exec.attemptId)
     exec.runtimeTiming.closeOpenSpans()
     exec.runtimeTiming.complete()
 
-    stream.status = this.computeTopicStatus(stream)
-    const isTopicDone = !isLiveStatus(stream.status)
+    stream.lifecycle.onActiveExecutionsChanged(stream)
 
     // A live sibling keeps the topic out of the terminal broadcast below, so
     // the dropped approval anchor must reach the shared cache on its own.
-    if (hadPendingApprovals && !isTopicDone) stream.lifecycle.onApprovalPendingChanged(stream)
-    const finalMessage = ensureTerminalFinalMessage(exec)
-
-    const result: StreamErrorResult = {
-      error,
-      finalMessage,
-      status: 'error',
-      modelId: exec.modelId,
-      attemptId: exec.attemptId,
-      ...(isTopicDone ? { topicAttemptWatermark: this.getTopicAttemptWatermark(stream) } : {}),
-      anchorMessageId: exec.anchorMessageId,
-      isTopicDone,
-      timings: { ...exec.timings },
-      runtimeTiming: exec.runtimeTiming.snapshot()
+    if (hadPendingApprovals) stream.lifecycle.onApprovalPendingChanged(stream)
+    ensureTerminalFinalMessage(exec)
+    const persistenceFailure = await this.broadcastExecutionError(stream, exec, error, false, 'persistence')
+    this.transitionAttempt(
+      stream.aggregate,
+      exec,
+      persistenceFailure
+        ? {
+            type: 'persist-failed',
+            error: persistenceFailure.error,
+            durableErrorWritten: persistenceFailure.durableErrorWritten
+          }
+        : { type: 'persisted' }
+    )
+    if (stream.aggregate.areAttemptsDurablySettled()) {
+      this.dropPendingSteers(topicId, 'error')
     }
+    this.planDurablySettledContinuation(stream, exec)
+    const topicQuiescent = stream.aggregate.isQuiescent()
+    stream.status = this.computeTopicStatus(stream)
+    if (this.deferBlockedExecutionPersistence(stream, exec, persistenceFailure)) return
+    if (persistenceFailure) exec.error = persistenceFailure.error
+    await this.broadcastExecutionError(stream, exec, persistenceFailure?.error ?? error, topicQuiescent, 'settled')
 
-    await this.dispatchToListeners(stream, 'onError', (listener) => listener.onError(result))
-
-    if (isTopicDone) {
+    if (topicQuiescent) {
       // Errored turn — drop any queued steer rather than chaining onto a failed turn.
       this.dropPendingSteers(topicId, 'error')
       this.runTerminalLifecycle(stream)
     }
+  }
+
+  private deferBlockedExecutionPersistence(
+    stream: ActiveStream,
+    exec: StreamExecution,
+    failure: PersistenceDispatchFailure | undefined
+  ): boolean {
+    if (!failure || failure.durableErrorWritten) return false
+
+    let blockedPortIds = new Set(failure.blockedPortIds)
+    const key = `execution:${exec.attemptId}`
+    this.blockedPersistenceRecoveries.set(key, {
+      topicId: stream.topicId,
+      retry: async () => {
+        const current = this.activeStreams.get(stream.topicId)
+        if (current !== stream || exec.attempt.state.phase !== 'persistence-blocked') return true
+
+        // Replay the ORIGINAL terminal write. A reply that completed cleanly before a
+        // transient storage outage settles as success once storage recovers — the error
+        // demotion is reserved for the durable-marker fallback below.
+        const retryFailure = await this.replayTerminalPersistence(
+          stream,
+          exec,
+          exec.attempt.state.outcome,
+          blockedPortIds
+        )
+        if (this.activeStreams.get(stream.topicId) !== stream || exec.attempt.state.phase !== 'persistence-blocked') {
+          return true
+        }
+        this.transitionAttempt(
+          stream.aggregate,
+          exec,
+          retryFailure
+            ? {
+                type: 'persist-failed',
+                error: retryFailure.error,
+                durableErrorWritten: retryFailure.durableErrorWritten
+              }
+            : { type: 'persisted' }
+        )
+        if (retryFailure && !retryFailure.durableErrorWritten) {
+          blockedPortIds = new Set(retryFailure.blockedPortIds)
+          return false
+        }
+        await this.settleUnblockedExecution(stream, exec)
+        return true
+      },
+      abandon: async () => {
+        if (this.activeStreams.get(stream.topicId) !== stream || exec.attempt.state.phase !== 'persistence-blocked') {
+          return
+        }
+        this.transitionAttempt(stream.aggregate, exec, { type: 'abandon' })
+        await this.settleUnblockedExecution(stream, exec)
+      }
+    })
+    logger.error('Topic persistence is blocked without a durable terminal marker; recovery queued', {
+      topicId: stream.topicId,
+      modelId: exec.modelId,
+      attemptId: exec.attemptId
+    })
+    return true
+  }
+
+  /** Dispatch the persistence-stage write matching the attempt's original outcome. */
+  private replayTerminalPersistence(
+    stream: ActiveStream,
+    exec: StreamExecution,
+    outcome: AttemptOutcome,
+    blockedPortIds: ReadonlySet<string>
+  ): Promise<PersistenceDispatchFailure | undefined> {
+    if (outcome.kind === 'done') return this.broadcastExecutionDone(stream, exec, false, 'persistence', blockedPortIds)
+    if (outcome.kind === 'aborted') {
+      return this.broadcastExecutionPaused(stream, exec, false, 'persistence', blockedPortIds)
+    }
+    return this.broadcastExecutionError(stream, exec, outcome.error, false, 'persistence', blockedPortIds)
+  }
+
+  /**
+   * Publish the settled terminal after an attempt leaves `persistence-blocked` (recovery
+   * or explicit abandon). Mirrors the settled tails of onExecutionDone/Paused/Error; recovered
+   * clean turns use the same chat/Agent continuation planner as unblocked completions.
+   */
+  private async settleUnblockedExecution(stream: ActiveStream, exec: StreamExecution): Promise<void> {
+    const state = exec.attempt.state
+    if (state.phase !== 'settled') return
+    const outcome = state.outcome
+    if (outcome.kind === 'error') exec.error = outcome.error
+
+    const runtimeOutcome = stream.aggregate.runtimeOutcome()
+    const attemptsDurablySettled = stream.aggregate.areAttemptsDurablySettled()
+    if (attemptsDurablySettled && (runtimeOutcome === 'error' || runtimeOutcome === 'aborted')) {
+      this.dropPendingSteers(stream.topicId, runtimeOutcome)
+    }
+    const continuation = this.planDurablySettledContinuation(stream, exec)
+    const topicQuiescent = stream.aggregate.isQuiescent()
+    stream.status = this.computeTopicStatus(stream)
+
+    if (outcome.kind === 'done') {
+      await this.broadcastExecutionDone(stream, exec, topicQuiescent, 'settled')
+    } else if (outcome.kind === 'aborted') {
+      await this.broadcastExecutionPaused(stream, exec, topicQuiescent, 'settled')
+    } else {
+      await this.broadcastExecutionError(stream, exec, outcome.error, topicQuiescent, 'settled')
+    }
+
+    if (continuation === 'chat') this.scheduleNextChatTurn(stream.topicId)
+    else if (topicQuiescent) this.runTerminalLifecycle(stream)
+  }
+
+  /** Decide successor work only after every attempt has a durable terminal. Chat steers win because
+   *  they are manager-owned; Agent continuations are registered here and launched by the runtime. */
+  private planDurablySettledContinuation(stream: ActiveStream, exec: StreamExecution): 'chat' | 'agent' | undefined {
+    if (!stream.aggregate.areAttemptsDurablySettled()) return undefined
+    const outcome = stream.aggregate.runtimeOutcome()
+    if (outcome === 'done' && this.hasPendingSteer(stream.topicId)) return 'chat'
+    if (!isAgentSessionTopic(stream.topicId) || (outcome !== 'done' && outcome !== 'error')) return undefined
+    const runtime = application.get('AgentSessionRuntimeService')
+    const runtimeWillContinue =
+      outcome === 'error'
+        ? runtime.willContinueTopic(stream.topicId, 'error')
+        : runtime.willContinueTopic(stream.topicId)
+    if (!runtimeWillContinue) return undefined
+
+    const continuationId = `agent:${exec.attemptId}`
+    stream.aggregate.queueContinuation(continuationId)
+    stream.aggregate.makeContinuationEligible(continuationId)
+    stream.aggregate.startContinuation(continuationId)
+    return 'agent'
   }
 
   /** Drop a topic's queued steers on a non-clean terminal, surfacing the discard. Their persisted
@@ -1392,81 +2168,100 @@ export class AiStreamManager extends BaseService {
         reason,
         droppedIds: dropped.map((item) => item.userMessageId)
       })
+      const aggregate = this.activeStreams.get(topicId)?.aggregate
+      for (const item of dropped) aggregate?.terminateContinuation(item.continuationId, reason)
     }
     this.pendingSteers.delete(topicId)
   }
 
   /**
-   * Surface a stream error to a topic's transport subscribers WITHOUT mutating execution
-   * state or re-running persistence. Used when terminal persistence fails: the DB row is driven
-   * to `error` separately and the original terminal event is suppressed. Persistence listeners
-   * are skipped because they just failed and would loop. No-op once the stream has drained.
-   */
-  broadcastTopicError(topicId: string, modelId: UniqueModelId | undefined, error: SerializedError): void {
-    const stream = this.activeStreams.get(topicId)
-    if (!stream) return
-    const exec = modelId ? stream.executions.get(modelId) : undefined
-    const isTopicDone = !isLiveStatus(stream.status)
-    const result: StreamErrorResult = {
-      error,
-      status: 'error',
-      modelId,
-      attemptId: exec?.attemptId,
-      ...(isTopicDone ? { topicAttemptWatermark: this.getTopicAttemptWatermark(stream) } : {}),
-      anchorMessageId: exec?.anchorMessageId,
-      isTopicDone
-    }
-    for (const listener of stream.listeners.values()) {
-      if (listener.id.startsWith('persistence:')) continue
-      try {
-        void listener.onError(result)
-      } catch (err) {
-        logger.warn('broadcastTopicError listener threw', { topicId, err })
-      }
-    }
-  }
-
-  /**
    * Settle a topic stream that a chaining turn kept alive (`isTopicDone=false`, terminal lifecycle
    * skipped) when the agent runtime's queued continuation could NOT be launched — e.g. its drain
-   * re-check found the agent model deleted. `broadcastTopicError` alone only notifies current
-   * subscribers: it leaves the held stream in `activeStreams` with its terminal lifecycle un-run, so
-   * the cross-window status cache stays `streaming` and a re-attaching window still sees the stale
-   * prior turn as live. Surface the error to transport subscribers (persistence skipped — the
-   * continuation turn never opened), write the terminal status, and run the terminal lifecycle so the
-   * status cache settles and the stream is evicted. Mirrors the chat path's `failChatContinuation`.
+   * re-check found the agent model deleted. Surface the error to transport subscribers (persistence
+   * skipped because the continuation never opened), then run the terminal lifecycle so the status
+   * cache settles and the stream is evicted. Mirrors the chat path's `failChatContinuation`.
    */
-  terminateHeldTopicStream(topicId: string, modelId: UniqueModelId | undefined, error: SerializedError): void {
+  failTopicContinuation(topicId: string, _modelId: UniqueModelId | undefined, error: SerializedError): void {
     const stream = this.activeStreams.get(topicId)
     if (!stream) return
-    const exec = modelId ? stream.executions.get(modelId) : undefined
-    const result: StreamErrorResult = {
-      error,
-      status: 'error',
-      modelId,
-      attemptId: exec?.attemptId,
+    const continuationId = stream.aggregate.dispatchingContinuationId()
+    if (!continuationId) return
+    void this.failCapturedTopicContinuation(stream, continuationId, error)
+  }
+
+  /** Bind a delayed failure to the continuation that is current now, never a later topic cycle. */
+  failTopicContinuationWhenReady(
+    topicId: string,
+    _modelId: UniqueModelId | undefined,
+    error: SerializedError,
+    ready: Promise<unknown>
+  ): void {
+    const stream = this.activeStreams.get(topicId)
+    const continuationId = stream?.aggregate.dispatchingContinuationId()
+    if (!stream || !continuationId) return
+    void ready
+      .then(() => {
+        if (this.activeStreams.get(topicId) !== stream) return
+        return this.failCapturedTopicContinuation(stream, continuationId, error)
+      })
+      .catch((readyError) => {
+        logger.error('Deferred topic continuation failure barrier rejected', { topicId, readyError })
+      })
+  }
+
+  private async failCapturedTopicContinuation(
+    stream: ActiveStream,
+    continuationId: string,
+    error: SerializedError
+  ): Promise<void> {
+    if (!stream.aggregate.finishContinuation(continuationId, 'failed')) return
+    stream.status = stream.aggregate.status()
+    if (stream.aggregate.isQuiescent()) await this.publishTopicQuiescence(stream, 'error', error)
+  }
+
+  /** Publish a topic-only barrier after a continuation ends without opening another attempt. */
+  private async publishTopicQuiescence(
+    stream: ActiveStream,
+    outcome: 'error' | 'aborted',
+    error?: SerializedError,
+    listeners?: Iterable<StreamListener>
+  ): Promise<void> {
+    if (!stream.aggregate.isQuiescent()) return
+    const controlRevision = stream.aggregate.issueControlRevision()
+    const common = {
       topicAttemptWatermark: this.getTopicAttemptWatermark(stream),
-      anchorMessageId: exec?.anchorMessageId,
-      isTopicDone: true
+      isTopicDone: true as const,
+      cycleId: stream.aggregate.cycleId,
+      controlRevision,
+      topicControlRevision: controlRevision
     }
-    for (const listener of stream.listeners.values()) {
-      if (listener.id.startsWith('persistence:')) continue
-      try {
-        void listener.onError(result)
-      } catch (err) {
-        logger.warn('terminateHeldTopicStream listener threw', { topicId, err })
-      }
+    const result: StreamErrorResult | StreamPausedResult =
+      outcome === 'error'
+        ? { ...common, status: 'error', error: error ?? serializeError(new Error('Topic continuation failed')) }
+        : { ...common, status: 'paused' }
+    if (result.status === 'error') {
+      await this.dispatchToListeners(stream, 'onError', (listener) => listener.onError(result), listeners)
+    } else {
+      await this.dispatchToListeners(stream, 'onPaused', (listener) => listener.onPaused(result), listeners)
     }
-    stream.status = 'error'
+    await this.dispatchCleanupPorts(stream, result)
     this.runTerminalLifecycle(stream)
   }
 
   /** Chat defers 30 s, prompt evicts immediately. */
   private runTerminalLifecycle(stream: ActiveStream): void {
+    if (!stream.aggregate.isQuiescent()) {
+      logger.error('Refused terminal lifecycle for non-quiescent topic', {
+        topicId: stream.topicId,
+        status: stream.status
+      })
+      return
+    }
+    stream.aggregate.beginGrace()
     stream.lifecycle.onTerminal(stream)
     stream.lifecycle.cleanup(stream, () => {
       if (this.activeStreams.get(stream.topicId) === stream) {
-        this.activeStreams.delete(stream.topicId)
+        this.evictStream(stream.topicId)
       }
     })
   }
@@ -1512,19 +2307,21 @@ export class AiStreamManager extends BaseService {
     }
 
     const previous = this.activeStreams.get(topicId)
-    // Never evict a still-live/unsettled stream: its terminal hook hasn't run, so evicting would
-    // strand the partial-output persistence (`onExecutionPaused` early-returns on a missing stream).
-    // Let that hook drive — it chains on a clean done or drops on abort/error.
-    if (previous && isLiveStatus(previous.status)) return
+    // The continuation lease may become eligible only after every admitted attempt is durable.
+    if (previous && !previous.aggregate.areAttemptsDurablySettled()) return
+    if (previous) {
+      previous.aggregate.queueContinuation(pending.continuationId)
+      if (!previous.aggregate.makeContinuationEligible(pending.continuationId)) return
+      if (!previous.aggregate.startContinuation(pending.continuationId)) return
+    }
 
     // Commit to consuming the head only now that we're actually going to dispatch it.
     queue.shift()
     if (queue.length === 0) this.pendingSteers.delete(topicId)
 
     const carried = previous ? [...previous.listeners.values()].filter(isRendererListener) : []
-    if (previous) this.evictStream(topicId)
 
-    const { userMessageId, reasoningEffort, fastMode } = pending
+    const { continuationId, userMessageId, reasoningEffort, fastMode } = pending
     const req: MainDispatchRequest = {
       trigger: 'steer-continuation',
       topicId,
@@ -1534,6 +2331,7 @@ export class AiStreamManager extends BaseService {
     }
     try {
       await this.dispatch(carried[0] ?? nullStreamListener, req)
+      previous?.aggregate.finishContinuation(continuationId, 'consumed')
     } catch (error) {
       // The continuation never opened (steer row deleted, no default model configured, SQLITE_BUSY …).
       // `onExecutionDone`'s chaining path already skipped the terminal lifecycle and we evicted the
@@ -1541,7 +2339,7 @@ export class AiStreamManager extends BaseService {
       // every window spins). Surface the failure and write a terminal status. Don't re-queue — a
       // retry just re-fails, mirroring the agent runtime's `startNextTurn` failure path.
       logger.error('Chat steer continuation failed to launch', { topicId, userMessageId, error })
-      if (previous) this.failChatContinuation(previous, carried, serializeError(error))
+      if (previous) await this.failChatContinuation(previous, continuationId, carried, serializeError(error))
       return
     }
     // Re-attach any other windows that were on the prior turn (single subscriber goes through
@@ -1554,27 +2352,18 @@ export class AiStreamManager extends BaseService {
    * Surface the error to the carried renderer windows and write a terminal status so the topic's
    * status cache drops out of `streaming`; drop the rest of the queue (its rows stay resendable).
    * Persistence listeners are skipped — they belong to a turn that never opened. Mirrors the agent
-   * runtime's `broadcastTopicError` + terminal mark.
+   * runtime's continuation-failure terminal mark.
    */
-  private failChatContinuation(previous: ActiveStream, carried: StreamListener[], error: SerializedError): void {
-    const result: StreamErrorResult = {
-      error,
-      status: 'error',
-      modelId: undefined,
-      topicAttemptWatermark: this.getTopicAttemptWatermark(previous),
-      isTopicDone: true
-    }
-    for (const listener of carried) {
-      if (listener.id.startsWith('persistence:')) continue
-      try {
-        void listener.onError(result)
-      } catch (err) {
-        logger.warn('failChatContinuation listener threw', { topicId: previous.topicId, err })
-      }
-    }
-    previous.status = 'error'
-    previous.lifecycle.onTerminal(previous)
+  private async failChatContinuation(
+    previous: ActiveStream,
+    continuationId: string,
+    carried: StreamListener[],
+    error: SerializedError
+  ): Promise<void> {
+    previous.aggregate.finishContinuation(continuationId, 'failed')
     this.dropPendingSteers(previous.topicId, 'error')
+    previous.status = previous.aggregate.status()
+    if (previous.aggregate.isQuiescent()) await this.publishTopicQuiescence(previous, 'error', error, carried)
   }
 
   // ── Public: inspection snapshot ───────────────────────────────────
@@ -1589,7 +2378,7 @@ export class AiStreamManager extends BaseService {
       executions.push({
         modelId: exec.modelId,
         attemptId: exec.attemptId,
-        status: exec.status,
+        status: executionStatus(exec.attempt.state),
         anchorMessageId: exec.anchorMessageId,
         seedFromEmpty: exec.seedFromEmpty,
         abortSignal: exec.abortController.signal,
@@ -1622,44 +2411,13 @@ export class AiStreamManager extends BaseService {
     // the original caller.
     if (!stream.lifecycle.canAttach(stream)) return { status: 'not-found' }
 
-    if (stream.status === 'done' || stream.status === 'aborted') {
-      // Map per-execution finalMessages so multi-model topics can rebuild
-      // every sibling — not just the first. `finalMessage` (singular) is a
-      // backwards-compat convenience pointing at the first iteration; both
-      // are undefined-safe when the stream errored before any execution
-      // accumulated content.
-      const finalMessages: Partial<Record<UniqueModelId, CherryUIMessage>> = {}
-      let firstFinalMessage: CherryUIMessage | undefined
-      for (const exec of stream.executions.values()) {
-        if (!exec.finalMessage) continue
-        const finalMessage = projectStreamMessageForRenderer(req.topicId, exec.finalMessage)
-        finalMessages[exec.modelId] = finalMessage
-        if (!firstFinalMessage) firstFinalMessage = finalMessage
-      }
-      return {
-        status: stream.status === 'aborted' ? 'paused' : 'done',
-        finalMessage: firstFinalMessage,
-        finalMessages
-      }
-    }
-    if (stream.status === 'error') {
-      // Pick the first execution that surfaced an error; undefined when no
-      // execution recorded one (rare — implies the stream entered the error
-      // state via a topic-level path with no per-exec error attached).
-      let firstError: SerializedError | undefined
-      for (const exec of stream.executions.values()) {
-        if (exec.error) {
-          firstError = exec.error
-          break
-        }
-      }
-      return { status: 'error', error: firstError }
-    }
-
     // Reconnect: compact-replay each execution's buffer in isolation so
     // text-delta / reasoning-delta merging stays per-execution.
-    const listener = new WebContentsListener(sender, req.topicId)
-    stream.listeners.set(listener.id, listener)
+    const topicOpen = !stream.aggregate.isQuiescent()
+    if (topicOpen) {
+      const listener = new WebContentsListener(sender, req.topicId)
+      stream.listeners.set(listener.id, listener)
+    }
 
     const totalDropped = [...stream.executions.values()].reduce((sum, exec) => sum + exec.droppedChunks, 0)
     if (totalDropped > 0) {
@@ -1670,12 +2428,64 @@ export class AiStreamManager extends BaseService {
     }
 
     const bufferedChunks: StreamChunkPayload[] = []
+    const attempts: NonNullable<Extract<AiStreamAttachResponse, { status: 'attached' }>['snapshot']>['attempts'] = []
     for (const exec of stream.executions.values()) {
-      bufferedChunks.push(
-        ...buildCompactReplay(exec.buffer, this.config.maxDeltaBytes).map(projectStreamChunkPayloadForRenderer)
-      )
+      const replayPlan = buildCompactReplayPlan(exec.buffer, this.config.maxDeltaBytes)
+      bufferedChunks.push(...replayPlan.map(({ payload }) => projectStreamChunkPayloadForRenderer(payload)))
+      const replayChunks = replayPlan.flatMap(({ payload, synthetic }): StreamProtocolReplayChunkEvent[] => {
+        if (
+          payload.executionId === undefined ||
+          payload.attemptId === undefined ||
+          payload.cycleId === undefined ||
+          payload.chunkSeq === undefined
+        ) {
+          return []
+        }
+        const projected = projectStreamChunkPayloadForRenderer(payload)
+        return [
+          {
+            type: 'chunk',
+            topicId: projected.topicId,
+            executionId: payload.executionId,
+            attemptId: payload.attemptId,
+            anchorMessageId: projected.anchorMessageId,
+            cycleId: payload.cycleId,
+            chunkSeq: payload.chunkSeq,
+            throughChunkSeq: payload.throughChunkSeq ?? payload.chunkSeq,
+            chunk: projected.chunk,
+            ...(synthetic ? { synthetic: true as const } : {})
+          }
+        ]
+      })
+      attempts.push({
+        executionId: exec.modelId,
+        attemptId: exec.attemptId,
+        anchorMessageId: exec.anchorMessageId,
+        seedFromEmpty: exec.seedFromEmpty,
+        phase: exec.attempt.state.phase,
+        ...(exec.attempt.state.phase === 'finalizing' ||
+        exec.attempt.state.phase === 'persistence-blocked' ||
+        exec.attempt.state.phase === 'settled'
+          ? exec.attempt.state.outcome.kind === 'done'
+            ? { outcome: 'success' as const }
+            : exec.attempt.state.outcome.kind === 'aborted'
+              ? { outcome: 'paused' as const }
+              : { outcome: 'error' as const, error: exec.attempt.state.outcome.error }
+          : {}),
+        replayChunks,
+        throughChunkSeq: exec.nextChunkSeq
+      })
     }
-    return { status: 'attached', bufferedChunks }
+    return {
+      status: 'attached',
+      bufferedChunks,
+      snapshot: {
+        cycleId: stream.aggregate.cycleId,
+        controlRevision: stream.aggregate.controlRevision,
+        topicOpen,
+        attempts
+      }
+    }
   }
 
   detach(sender: Electron.WebContents, req: AiStreamDetachRequest): void {
@@ -1697,31 +2507,87 @@ export class AiStreamManager extends BaseService {
 
   // ── Internal helpers ──────────────────────────────────────────────
 
-  /**
-   * Loop: pull chunks from `AiService.streamText`, tee into broadcast +
-   * `readUIMessageStream` accumulator (writes each snapshot to
-   * `exec.finalMessage`), signal terminal status. See pipeStreamLoop.
-   */
-  private createAndLaunchExecution(
+  private settleAbortedReservation(input: SendInput, aggregate: TopicStreamAggregate, reason: string): SendResult {
+    const attemptIds = input.receipt?.reservedAttemptIds
+    if (!attemptIds || attemptIds.length !== input.models.length) {
+      throw new Error(`Missing reserved attempts for aborted dispatch on topic ${input.topicId}`)
+    }
+
+    const executions = new Map<UniqueModelId, StreamExecution>()
+    for (const [index, model] of input.models.entries()) {
+      const attemptId = attemptIds[index]
+      if (attemptId === undefined) {
+        throw new Error(`Missing reserved attempt ${index} for aborted dispatch on topic ${input.topicId}`)
+      }
+      const exec = this.createReservedExecution(
+        aggregate,
+        input.topicId,
+        model.modelId,
+        model.request,
+        input.siblingsGroupId,
+        model.runtimeTimingSeed,
+        model.seedFromEmpty,
+        model.rootSpan,
+        model.abortController,
+        attemptId
+      )
+      if (!exec.abortController.signal.aborted) exec.abortController.abort(reason)
+      exec.timings.completedAt = performance.now()
+      if (!this.transitionAttempt(aggregate, exec, { type: 'abort', reason })) {
+        throw new Error(`Attempt ${exec.attemptId} could not consume Stop for topic ${input.topicId}`)
+      }
+      executions.set(model.modelId, exec)
+    }
+
+    const stream: ActiveStream = {
+      topicId: input.topicId,
+      aggregate,
+      executions,
+      persistencePorts: new Map((input.persistencePorts ?? []).map((port) => [port.id, port])),
+      cleanupPorts: new Map((input.cleanupPorts ?? []).map((port) => [port.id, port])),
+      listeners: new Map(input.listeners.map((listener) => [listener.id, listener])),
+      status: 'pending',
+      isMultiModel: executions.size > 1,
+      lifecycle: input.lifecycle ?? this.chatLifecycle
+    }
+    aggregate.activate()
+    this.activeStreams.set(input.topicId, stream)
+    stream.lifecycle.onCreated(stream)
+
+    for (const exec of executions.values()) {
+      exec.loopPromise = Promise.resolve().then(() =>
+        this.onExecutionPaused(input.topicId, exec.modelId, exec.attemptId)
+      )
+    }
+
+    return { mode: 'started', activeExecutions: [...executions.values()].map(toActiveExecution) }
+  }
+
+  private createReservedExecution(
+    aggregate: TopicStreamAggregate,
     topicId: string,
     modelId: UniqueModelId,
     request: ManagedAiStreamRequest,
-    siblingsGroupId?: number,
-    runtimeTimingSeed?: MessageRuntimeTiming,
-    seedFromEmpty?: boolean,
-    rootSpan?: Span,
-    abortController?: AbortController
+    siblingsGroupId: number | undefined,
+    runtimeTimingSeed: MessageRuntimeTiming | undefined,
+    seedFromEmpty: boolean | undefined,
+    rootSpan: Span | undefined,
+    abortController: AbortController | undefined,
+    attemptId: AttemptId
   ): StreamExecution {
-    // `loopPromise` is overwritten right after launch; initialise to a resolved sentinel
-    // so the `exec` object reference is stable inside the arrow function below.
-    const exec: StreamExecution = {
+    const attempt = aggregate.attempt(attemptId)
+    if (!attempt || attempt.state.phase !== 'reserved') {
+      throw new Error(`Attempt ${attemptId} is not reserved for topic ${topicId}`)
+    }
+    return {
       modelId,
-      attemptId: ++this.nextExecutionAttemptSequence,
+      attemptId,
       anchorMessageId: request.messageId,
       seedFromEmpty,
       abortController: abortController ?? new AbortController(),
-      status: 'streaming',
+      attempt,
       buffer: [],
+      nextChunkSeq: 0,
       droppedChunks: 0,
       siblingsGroupId,
       timings: { startedAt: performance.now() },
@@ -1729,23 +2595,60 @@ export class AiStreamManager extends BaseService {
       loopPromise: Promise.resolve(),
       rootSpan
     }
+  }
+
+  /**
+   * Loop: pull chunks from `AiService.streamText`, tee into broadcast +
+   * `readUIMessageStream` accumulator (writes each snapshot to
+   * `exec.finalMessage`), signal terminal status. See pipeStreamLoop.
+   */
+  private createAndLaunchExecution(
+    aggregate: TopicStreamAggregate,
+    topicId: string,
+    modelId: UniqueModelId,
+    request: ManagedAiStreamRequest,
+    siblingsGroupId?: number,
+    runtimeTimingSeed?: MessageRuntimeTiming,
+    seedFromEmpty?: boolean,
+    rootSpan?: Span,
+    abortController?: AbortController,
+    reservedAttemptId?: AttemptId
+  ): StreamExecution {
+    const attemptId = reservedAttemptId ?? toAttemptId(++this.nextExecutionAttemptSequence)
+    if (reservedAttemptId === undefined) aggregate.reserveAttempt(attemptId)
+    // `loopPromise` is overwritten right after launch; initialise to a resolved sentinel
+    // so the `exec` object reference is stable inside the arrow function below.
+    const exec = this.createReservedExecution(
+      aggregate,
+      topicId,
+      modelId,
+      request,
+      siblingsGroupId,
+      runtimeTimingSeed,
+      seedFromEmpty,
+      rootSpan,
+      abortController,
+      attemptId
+    )
+    this.transitionAttempt(aggregate, exec, { type: 'launch' })
 
     const launchLoop = rootSpan
       ? () =>
           otelContext.with(trace.setSpan(otelContext.active(), rootSpan), () =>
-            this.runExecutionLoop(topicId, modelId, request, exec)
+            this.runExecutionLoop(aggregate, topicId, modelId, request, exec)
           )
-      : () => this.runExecutionLoop(topicId, modelId, request, exec)
+      : () => this.runExecutionLoop(aggregate, topicId, modelId, request, exec)
 
     exec.loopPromise = launchLoop().catch((err) => {
       // Defensive funnel for sync throws (e.g. `streamText` rejects before returning a stream).
-      return this.onExecutionError(topicId, modelId, serializeError(err), exec)
+      return this.onExecutionError(topicId, modelId, serializeError(err), exec.attemptId)
     })
 
     return exec
   }
 
   private async runExecutionLoop(
+    aggregate: TopicStreamAggregate,
     topicId: string,
     modelId: UniqueModelId,
     request: ManagedAiStreamRequest,
@@ -1768,7 +2671,12 @@ export class AiStreamManager extends BaseService {
         // shape as runtimeTimingSink) so the UI can show "compacting".
         compactionSink: (anchorId, data) => {
           // Broadcast for the live indicator…
-          this.onChunk(topicId, modelId, { type: 'data-compaction-anchor', id: anchorId, data } as UIMessageChunk, exec)
+          this.onChunk(
+            topicId,
+            modelId,
+            { type: 'data-compaction-anchor', id: anchorId, data } as UIMessageChunk,
+            exec.attemptId
+          )
           // …and record it, because the broadcast branch is NOT the accumulator
           // branch (pipeStreamLoop tees the stream), so nothing here would
           // otherwise reach the persisted message.
@@ -1779,8 +2687,15 @@ export class AiStreamManager extends BaseService {
         }
       })
     } catch (err) {
-      if (!signal.aborted) logger.error('streamText failed before stream start', { topicId, modelId, err })
-      await this.onExecutionError(topicId, modelId, serializeError(err), exec)
+      if (signal.aborted) {
+        if (isAttemptRunning(exec.attempt.state)) {
+          this.transitionAttempt(aggregate, exec, { type: 'abort', reason: String(signal.reason ?? 'aborted') })
+        }
+        await this.onExecutionPaused(topicId, modelId, exec.attemptId)
+        return
+      }
+      logger.error('streamText failed before stream start', { topicId, modelId, err })
+      await this.onExecutionError(topicId, modelId, serializeError(err), exec.attemptId)
       return
     }
 
@@ -1802,13 +2717,13 @@ export class AiStreamManager extends BaseService {
 
     const result = await pipeStreamLoop(stream, signal, {
       onChunk: (chunk) => {
-        this.onChunk(topicId, modelId, chunk, exec)
+        this.onChunk(topicId, modelId, chunk, exec.attemptId)
         // A tool awaiting human approval emits no chunks while it waits, so the normal (short) idle
         // timeout would kill a legitimate deliberation. Re-arm with the generous approval bound
         // instead of pausing entirely — an unresponsive renderer still can't hang the stream forever.
         // Keyed off the pending-approval set (`onChunk` updated it above), so a parallel tool's output
         // clearing its own id keeps the generous bound while any approval is still outstanding.
-        if (exec.pendingApprovalToolCallIds?.size) idle.reset(this.config.approvalIdleTimeoutMs)
+        if (exec.attempt.pendingApprovalToolCallIds.size) idle.reset(this.config.approvalIdleTimeoutMs)
       },
       accumulatorSeed,
       onAccumulatedSnapshot: (msg) => {
@@ -1821,34 +2736,48 @@ export class AiStreamManager extends BaseService {
     if (result.threw !== undefined) {
       if (signal.aborted) {
         logger.debug('Execution aborted', { topicId, modelId, reason: signal.reason })
-      } else {
-        logger.error('Execution loop error', { topicId, modelId, err: result.threw.error })
+        if (isAttemptRunning(exec.attempt.state)) {
+          this.transitionAttempt(aggregate, exec, { type: 'abort', reason: String(signal.reason ?? 'aborted') })
+        }
+        await this.onExecutionPaused(topicId, modelId, exec.attemptId)
+        return
       }
+      logger.error('Execution loop error', { topicId, modelId, err: result.threw.error })
       const fromThrow = serializeError(result.threw.error)
       const serialized =
-        result.streamErrorText !== undefined && !signal.aborted && !hasHttpMetadata(fromThrow)
+        result.streamErrorText !== undefined && !hasHttpMetadata(fromThrow)
           ? errorFromStreamChunk(result.streamErrorText)
           : fromThrow
-      await this.onExecutionError(topicId, modelId, serialized, exec)
+      await this.onExecutionError(topicId, modelId, serialized, exec.attemptId)
       return
     }
 
     if (signal.aborted) {
       // The idle-timeout path aborts `exec.abortController` directly (via `withIdleTimeout`)
-      // without going through `abort()`, so `exec.status` is still 'streaming' on this clean
+      // without going through `abort()`, so the attempt is still running on this clean
       // exit. Promote it so the truncated reply is persisted as `paused`, not `success`
-      // (onExecutionPaused is a no-op unless status is 'aborted').
-      if (exec.status === 'streaming') exec.status = 'aborted'
-      await this.onExecutionPaused(topicId, modelId, exec)
+      // (onExecutionPaused is a no-op unless the outcome is aborted).
+      if (isAttemptRunning(exec.attempt.state)) {
+        this.transitionAttempt(aggregate, exec, { type: 'abort', reason: String(signal.reason ?? 'idle-timeout') })
+      }
+      await this.onExecutionPaused(topicId, modelId, exec.attemptId)
     } else if (result.streamErrorText !== undefined) {
-      await this.onExecutionError(topicId, modelId, errorFromStreamChunk(result.streamErrorText), exec)
+      await this.onExecutionError(topicId, modelId, errorFromStreamChunk(result.streamErrorText), exec.attemptId)
     } else {
-      await this.onExecutionDone(topicId, modelId, exec)
+      await this.onExecutionDone(topicId, modelId, exec.attemptId)
     }
   }
 
   /** Broadcast done for a single execution to all topic listeners. */
-  private async broadcastExecutionDone(stream: ActiveStream, exec: StreamExecution, isTopicDone = true): Promise<void> {
+  private async broadcastExecutionDone(
+    stream: ActiveStream,
+    exec: StreamExecution,
+    isTopicDone: boolean,
+    phase: 'persistence' | 'settled',
+    persistencePortIds?: ReadonlySet<string>
+  ): Promise<PersistenceDispatchFailure | undefined> {
+    const controlRevision = stream.aggregate.controlRevision
+    const topicControlRevision = isTopicDone ? stream.aggregate.issueControlRevision() : undefined
     const result: StreamDoneResult = {
       finalMessage: exec.finalMessage,
       status: 'success',
@@ -1857,19 +2786,31 @@ export class AiStreamManager extends BaseService {
       ...(isTopicDone ? { topicAttemptWatermark: this.getTopicAttemptWatermark(stream) } : {}),
       anchorMessageId: exec.anchorMessageId,
       isTopicDone,
+      cycleId: stream.aggregate.cycleId,
+      controlRevision,
+      topicControlRevision,
       // Snapshot timings so listeners see a stable copy even if the
       // execution object is mutated after dispatch.
       timings: { ...exec.timings },
       runtimeTiming: exec.runtimeTiming.snapshot()
     }
+    if (phase === 'persistence') {
+      return this.dispatchToPersistencePorts(stream, 'onDone', (port) => port.onDone(result), persistencePortIds)
+    }
     await this.dispatchToListeners(stream, 'onDone', (listener) => listener.onDone(result))
+    if (isTopicDone) await this.dispatchCleanupPorts(stream, result)
+    return undefined
   }
 
   private async broadcastExecutionPaused(
     stream: ActiveStream,
     exec: StreamExecution,
-    isTopicDone = true
-  ): Promise<void> {
+    isTopicDone: boolean,
+    phase: 'persistence' | 'settled',
+    persistencePortIds?: ReadonlySet<string>
+  ): Promise<PersistenceDispatchFailure | undefined> {
+    const controlRevision = stream.aggregate.controlRevision
+    const topicControlRevision = isTopicDone ? stream.aggregate.issueControlRevision() : undefined
     const result = {
       finalMessage: exec.finalMessage,
       status: 'paused' as const,
@@ -1878,89 +2819,152 @@ export class AiStreamManager extends BaseService {
       ...(isTopicDone ? { topicAttemptWatermark: this.getTopicAttemptWatermark(stream) } : {}),
       anchorMessageId: exec.anchorMessageId,
       isTopicDone,
+      cycleId: stream.aggregate.cycleId,
+      controlRevision,
+      topicControlRevision,
       timings: { ...exec.timings },
       runtimeTiming: exec.runtimeTiming.snapshot()
     }
+    if (phase === 'persistence') {
+      return this.dispatchToPersistencePorts(stream, 'onPaused', (port) => port.onPaused(result), persistencePortIds)
+    }
     await this.dispatchToListeners(stream, 'onPaused', (listener) => listener.onPaused(result))
+    if (isTopicDone) await this.dispatchCleanupPorts(stream, result)
+    return undefined
+  }
+
+  private async broadcastExecutionError(
+    stream: ActiveStream,
+    exec: StreamExecution,
+    error: SerializedError,
+    isTopicDone: boolean,
+    phase: 'persistence' | 'settled',
+    persistencePortIds?: ReadonlySet<string>
+  ): Promise<PersistenceDispatchFailure | undefined> {
+    const controlRevision = stream.aggregate.controlRevision
+    const topicControlRevision = isTopicDone ? stream.aggregate.issueControlRevision() : undefined
+    const result: StreamErrorResult = {
+      error,
+      finalMessage: exec.finalMessage,
+      status: 'error',
+      modelId: exec.modelId,
+      attemptId: exec.attemptId,
+      ...(isTopicDone ? { topicAttemptWatermark: this.getTopicAttemptWatermark(stream) } : {}),
+      anchorMessageId: exec.anchorMessageId,
+      isTopicDone,
+      cycleId: stream.aggregate.cycleId,
+      controlRevision,
+      topicControlRevision,
+      timings: { ...exec.timings },
+      runtimeTiming: exec.runtimeTiming.snapshot()
+    }
+    if (phase === 'persistence') {
+      return this.dispatchToPersistencePorts(stream, 'onError', (port) => port.onError(result), persistencePortIds)
+    }
+    await this.dispatchToListeners(stream, 'onError', (listener) => listener.onError(result))
+    if (isTopicDone) await this.dispatchCleanupPorts(stream, result)
+    return undefined
   }
 
   private getTopicAttemptWatermark(stream: ActiveStream): number {
-    // Valid because attempt ids come from the process-global monotonic sequence;
-    // replacing a model entry therefore always fences every older attempt it displaced.
-    let watermark = 0
-    for (const execution of stream.executions.values()) watermark = Math.max(watermark, execution.attemptId)
-    return watermark
+    return stream.aggregate.attemptWatermark()
   }
 
   /**
-   * Skips dead listeners and isolates throws. Persistence finishes before renderer/runtime
-   * notification, while cleanup work remains last.
+   * Skips dead listeners and isolates notification failures. An explicit
+   * `listeners` iterable (e.g. carried-forward renderer listeners of an
+   * evicted stream) is dispatched with the same policy but never pruned.
    */
   private async dispatchToListeners(
     stream: ActiveStream,
     event: 'onDone' | 'onPaused' | 'onError',
-    invoke: (listener: StreamListener) => void | Promise<void>
+    invoke: (listener: StreamListener) => void | Promise<void>,
+    listeners?: Iterable<StreamListener>
   ): Promise<void> {
+    if (listeners) {
+      for (const listener of listeners) {
+        if (!listener.isAlive()) continue
+        try {
+          await invoke(listener)
+        } catch (err) {
+          logger.warn('Listener threw', { topicId: stream.topicId, listenerId: listener.id, event, err })
+        }
+      }
+      return
+    }
     const dead: string[] = []
-    const listeners = [...stream.listeners]
-    const orderedListeners = [
-      ...listeners.filter(([, listener]) => listener.terminalPhase === 'persistence'),
-      ...listeners.filter(([, listener]) => listener.terminalPhase === undefined),
-      ...listeners.filter(([, listener]) => listener.terminalPhase === 'cleanup')
-    ]
-    let suppressNotification = false
-
-    for (const [id, listener] of orderedListeners) {
+    for (const [id, listener] of stream.listeners) {
       if (!listener.isAlive()) {
         dead.push(id)
         continue
       }
-      if (suppressNotification && listener.terminalPhase === undefined) continue
       try {
         await invoke(listener)
       } catch (err) {
-        if (listener.terminalPhase === 'persistence' && err instanceof TerminalPersistenceError) {
-          suppressNotification = true
-          continue
-        }
         logger.warn('Listener threw', { topicId: stream.topicId, listenerId: id, event, err })
       }
     }
     for (const id of dead) stream.listeners.delete(id)
   }
 
-  /**
-   * Terminal topic status with tool-approval surface applied. The
-   * `awaiting-approval` status is the cross-window pause indicator; the
-   * continue stream's `onCreated → pending` broadcast clears it.
-   * Guarded to terminal statuses so a still-streaming multi-model topic
-   * isn't mis-flagged.
-   */
-  private resolveTerminalStatus(stream: ActiveStream): ActiveStream['status'] {
-    const status = this.computeTopicStatus(stream)
-    if (status === 'done' || status === 'aborted') {
-      for (const exec of stream.executions.values()) {
-        if (exec.pendingApprovalToolCallIds?.size) return 'awaiting-approval'
+  private async dispatchToPersistencePorts(
+    stream: ActiveStream,
+    event: 'onDone' | 'onPaused' | 'onError',
+    invoke: (port: StreamPersistencePort) => void | Promise<void>,
+    portIds?: ReadonlySet<string>
+  ): Promise<PersistenceDispatchFailure | undefined> {
+    let persistenceFailure: PersistenceDispatchFailure | undefined
+    for (const [id, port] of stream.persistencePorts) {
+      if (portIds && !portIds.has(id)) continue
+      try {
+        await invoke(port)
+      } catch (err) {
+        if (err instanceof TerminalPersistenceError) {
+          if (!persistenceFailure) {
+            persistenceFailure = {
+              error: err.serializedError,
+              durableErrorWritten: err.durableErrorWritten,
+              blockedPortIds: new Set()
+            }
+          } else if (!err.durableErrorWritten) {
+            persistenceFailure.durableErrorWritten = false
+          }
+          if (!err.durableErrorWritten) persistenceFailure.blockedPortIds.add(id)
+        } else {
+          logger.warn('Persistence port threw', { topicId: stream.topicId, persistencePortId: id, event, err })
+          persistenceFailure ??= { error: serializeError(err), durableErrorWritten: false, blockedPortIds: new Set() }
+          persistenceFailure.durableErrorWritten = false
+          persistenceFailure.blockedPortIds.add(id)
+        }
       }
     }
-    return status
+    return persistenceFailure
+  }
+
+  private async dispatchCleanupPorts(
+    stream: ActiveStream,
+    result: StreamDoneResult | StreamPausedResult | StreamErrorResult
+  ): Promise<void> {
+    for (const [id, port] of stream.cleanupPorts) {
+      try {
+        await port.onTopicQuiesced(result)
+      } catch (err) {
+        logger.warn('Cleanup port threw', { topicId: stream.topicId, cleanupPortId: id, err })
+      }
+    }
   }
 
   private computeTopicStatus(stream: ActiveStream): ActiveStream['status'] {
-    let hasStreaming = false
-    let hasError = false
-    let allAborted = true
+    return stream.aggregate.status()
+  }
 
-    for (const exec of stream.executions.values()) {
-      if (exec.status === 'streaming') hasStreaming = true
-      if (exec.status === 'error') hasError = true
-      if (exec.status !== 'aborted') allAborted = false
+  private getOrCreateTopicAggregate(topicId: string): TopicStreamAggregate {
+    let aggregate = this.topicAggregates.get(topicId)
+    if (!aggregate) {
+      aggregate = new TopicStreamAggregate(topicId, ++this.nextTopicCycleSequence)
+      this.topicAggregates.set(topicId, aggregate)
     }
-
-    if (hasStreaming) return stream.status === 'pending' ? 'pending' : 'streaming'
-    if (allAborted) return 'aborted'
-    if (hasError) return 'error'
-    return 'done'
+    return aggregate
   }
 
   /** Immediate eviction (cancels grace-period timer if any). Used by `send` over previous-grace-period streams. */
@@ -1968,10 +2972,21 @@ export class AiStreamManager extends BaseService {
     const stream = this.activeStreams.get(topicId)
     if (!stream) return
     if (stream.cleanupTimer) clearTimeout(stream.cleanupTimer)
-    // Leak guard for executions whose terminal handler never fired; `endRootSpan` is idempotent.
+    for (const [key, recovery] of this.blockedPersistenceRecoveries) {
+      if (recovery.topicId === topicId) this.blockedPersistenceRecoveries.delete(key)
+    }
+    const unsettledAttempts = [...stream.executions.values()].filter((exec) => !isAttemptSettled(exec.attempt.state))
+    if (unsettledAttempts.length > 0) {
+      logger.error('Evicting stream with unsettled attempts', {
+        topicId,
+        attempts: unsettledAttempts.map((exec) => ({ attemptId: exec.attemptId, phase: exec.attempt.state.phase }))
+      })
+    }
     for (const exec of stream.executions.values()) {
       endRootSpan(exec, 'aborted')
     }
+    stream.aggregate.evict()
     this.activeStreams.delete(topicId)
+    if (this.topicAggregates.get(topicId) === stream.aggregate) this.topicAggregates.delete(topicId)
   }
 }

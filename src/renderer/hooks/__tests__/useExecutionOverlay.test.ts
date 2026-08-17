@@ -5,6 +5,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 interface ExecutionTerminal {
+  attemptId?: number
   anchorMessageId?: string
   isAbort: boolean
   isError: boolean
@@ -21,6 +22,8 @@ const { fake } = vi.hoisted(() => {
   }
   const branches = new Map<string, Branch>()
   const terminalCbs = new Set<(id: string, t: ExecutionTerminal) => void>()
+  const topicQuiescedCbs = new Set<(event: { throughAttemptId: number }) => void>()
+  const settledAttemptIds = new Set<number>()
   const keyOf = (executionId: string, anchorMessageId?: string) =>
     JSON.stringify([executionId, anchorMessageId ?? null])
   const findBranch = (executionId: string, anchorMessageId?: string) => {
@@ -55,6 +58,9 @@ const { fake } = vi.hoisted(() => {
     isTopicOpen() {
       return false
     },
+    isSettled(attemptId: number) {
+      return settledAttemptIds.has(attemptId)
+    },
     unregister(executionId: string, anchorMessageId?: string) {
       const key = keyOf(executionId, anchorMessageId)
       const b = branches.get(key)
@@ -84,6 +90,10 @@ const { fake } = vi.hoisted(() => {
     onTopicStateChange() {
       return () => {}
     },
+    onTopicQuiesced(cb: (event: { throughAttemptId: number }) => void) {
+      topicQuiescedCbs.add(cb)
+      return () => topicQuiescedCbs.delete(cb)
+    },
     // test helpers
     emit(executionId: string, chunk: CherryUIMessageChunk, anchorMessageId?: string) {
       findBranch(executionId, anchorMessageId)?.controller.enqueue(chunk)
@@ -98,14 +108,20 @@ const { fake } = vi.hoisted(() => {
       }
     },
     terminal(executionId: string, t: ExecutionTerminal, anchorMessageId?: string) {
-      for (const cb of terminalCbs) cb(executionId, { ...t, anchorMessageId })
+      settledAttemptIds.add(t.attemptId ?? 1)
+      for (const cb of terminalCbs) cb(executionId, { attemptId: 1, ...t, anchorMessageId })
       api.close(executionId, anchorMessageId)
+    },
+    quiesce() {
+      for (const cb of topicQuiescedCbs) cb({ throughAttemptId: 1 })
     },
     listen() {},
     dispose() {},
     reset() {
       branches.clear()
       terminalCbs.clear()
+      topicQuiescedCbs.clear()
+      settledAttemptIds.clear()
     }
   }
   return { fake: api }
@@ -129,9 +145,11 @@ let TOPIC = 'topic-0'
 const A = 'openai::gpt-4o' as UniqueModelId
 const B = 'anthropic::claude' as UniqueModelId
 
-const exec = (executionId: UniqueModelId, anchorMessageId?: string): ActiveExecution => ({
+// Runtime contract: every attempt is unique and monotonic, so concurrent executions and
+// successive turns must carry distinct attemptIds (readers/settlement key on attemptId).
+const exec = (executionId: UniqueModelId, anchorMessageId?: string, attemptId = 1): ActiveExecution => ({
   executionId,
-  attemptId: 1,
+  attemptId,
   anchorMessageId
 })
 const asst = (id: string, parts: CherryUIMessage['parts'] = []): CherryUIMessage =>
@@ -203,7 +221,9 @@ afterEach(() => {
 describe('useExecutionOverlay', () => {
   it('N1 — anchored overlay isolation: each execution lands only on its own anchor', async () => {
     const ui = [asst('anchor-a'), asst('anchor-b')]
-    const { result } = renderHook(() => useExecutionOverlay(TOPIC, [exec(A, 'anchor-a'), exec(B, 'anchor-b')], ui))
+    const { result } = renderHook(() =>
+      useExecutionOverlay(TOPIC, [exec(A, 'anchor-a', 1), exec(B, 'anchor-b', 2)], ui)
+    )
 
     streamText(A, 'tA', 'helloA')
     streamText(B, 'tB', 'helloB')
@@ -228,14 +248,17 @@ describe('useExecutionOverlay', () => {
 
     // Turn 1 done → execution leaves activeExecutions.
     rerender({ execs: [], ui: ui1 })
-    // Turn 2 for the SAME model, a fresh placeholder anchor.
+    // Turn 2 for the SAME model, a fresh placeholder anchor — and a fresh attempt.
     const ui2 = [asst('anchor-1', [{ type: 'text', text: 'round-1' }]), asst('anchor-2')]
-    rerender({ execs: [exec(A, 'anchor-2')], ui: ui2 })
+    rerender({ execs: [exec(A, 'anchor-2', 2)], ui: ui2 })
 
     streamText(A, 't2', 'round-2')
     await waitFor(() => expect(textOf(result.current.overlay['anchor-2'])).toBe('round-2'))
     // No "round-1 + round-2" on the new anchor; old anchor not re-streamed.
     expect(textOf(result.current.overlay['anchor-2'])).toBe('round-2')
+    // The settled round-1 frame is retained until the status-edge handoff disposes it
+    // (the service does NOT self-clean on terminal while a consumer is mounted).
+    act(() => result.current.disposeOverlay('anchor-1'))
     expect(result.current.overlay['anchor-1']).toBeUndefined()
   })
 
@@ -251,13 +274,15 @@ describe('useExecutionOverlay', () => {
 
     const ui2 = [asst('anchor-1', [{ type: 'text', text: 'round-1' }]), asst('anchor-2')]
     await act(async () => {
-      rerender({ execs: [exec(A, 'anchor-2')], ui: ui2 })
+      rerender({ execs: [exec(A, 'anchor-2', 2)], ui: ui2 })
       await Promise.resolve()
     })
 
     streamText(A, 't2', 'round-2', { anchorMessageId: 'anchor-2' })
     await waitFor(() => expect(textOf(result.current.overlay['anchor-2'])).toBe('round-2'))
-    expect(result.current.overlay['anchor-1']).toBeUndefined()
+    // Attempt 1 never reached its terminal fence, so its reader and last frame survive the
+    // handoff window by design — but it is not re-streamed or polluted by round 2.
+    expect(textOf(result.current.overlay['anchor-1'])).toBe('round-1')
   })
 
   it('N3 — continue/tool seed: reader seeded from current DB anchor keeps prior parts', async () => {
@@ -341,7 +366,7 @@ describe('useExecutionOverlay', () => {
     let renderCount = 0
     const { result } = renderHook(() => {
       renderCount += 1
-      return useExecutionOverlay(TOPIC, [exec(A, 'anchor-a'), exec(B, 'anchor-b')], ui)
+      return useExecutionOverlay(TOPIC, [exec(A, 'anchor-a', 1), exec(B, 'anchor-b', 2)], ui)
     })
 
     await act(async () => {
@@ -485,13 +510,46 @@ describe('useExecutionOverlay', () => {
     await waitFor(() => expect(result.current.overlay['anchor-a']).toBeUndefined())
   })
 
-  it('does NOT fire onFinish when an execution leaves activeExecutions (why the status-driven handoff exists)', async () => {
+  it('retires persistent snapshots only after the TopicQuiesced refresh succeeds', async () => {
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    const ui = [asst('anchor-a')]
+    const { result } = renderHook(() =>
+      useExecutionOverlay(TOPIC, [exec(A, 'anchor-a')], ui, { refreshOnQuiesced: refresh })
+    )
+    streamText(A, 't', 'durable')
+    await waitFor(() => expect(result.current.overlay['anchor-a']).toBeDefined())
+    fake.terminal(A, { attemptId: 1, isAbort: false, isError: false })
+    await drainStreamMicrotasks()
+
+    act(() => fake.quiesce())
+
+    await waitFor(() => expect(result.current.overlay['anchor-a']).toBeUndefined())
+    expect(refresh).toHaveBeenCalledOnce()
+  })
+
+  it('retains persistent snapshots when the TopicQuiesced refresh fails', async () => {
+    const refresh = vi.fn().mockRejectedValue(new Error('refresh failed'))
+    const ui = [asst('anchor-a')]
+    const { result } = renderHook(() =>
+      useExecutionOverlay(TOPIC, [exec(A, 'anchor-a')], ui, { refreshOnQuiesced: refresh })
+    )
+    streamText(A, 't', 'last-good')
+    await waitFor(() => expect(result.current.overlay['anchor-a']).toBeDefined())
+    fake.terminal(A, { attemptId: 1, isAbort: false, isError: false })
+    await drainStreamMicrotasks()
+
+    act(() => fake.quiesce())
+
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce())
+    expect(textOf(result.current.overlay['anchor-a'])).toBe('last-good')
+    expect(result.current.refreshError?.message).toBe('refresh failed')
+  })
+
+  it('does NOT fire onFinish when an execution leaves activeExecutions before its exact terminal', async () => {
     // When the topic goes terminal, the execution drops out of `activeExecutions`
     // and the teardown loop `cancel()`s the reader, which SUPPRESSES `onFinish`.
-    // So overlay disposal cannot ride `onFinish` — it must be driven off the
-    // terminal status (see `useTopicOverlayHandoffOnTerminal`). This locks that
-    // assumption: if someone "fixes" onFinish to fire here, the handoff design
-    // must be revisited.
+    // So settlement cannot be inferred from Shared Cache disappearance; the
+    // exact attempt terminal and TopicQuiesced barrier remain authoritative.
     const onFinish = vi.fn()
     const ui = [asst('anchor-a')]
     const { rerender } = renderHook(

@@ -19,6 +19,7 @@ import {
 import { collectFileAttachments } from '@main/ai/messages/attachmentRouting'
 import { collectPersistedOutputPaths } from '@main/ai/messages/persistedOutputRendering'
 import { collectRetainedContext, type RetainedContext } from '@main/ai/messages/retainedContext'
+import { serializeError } from '@main/ai/utils/serializeError'
 import { messageService } from '@main/data/services/MessageService'
 import { providerService } from '@main/data/services/ProviderService'
 import { topicNamingService } from '@main/services/TopicNamingService'
@@ -37,6 +38,7 @@ import type { Model } from '@shared/data/types/model'
 import { parseUniqueModelId, type UniqueModelId } from '@shared/data/types/model'
 import { getKnowledgeBaseIdsFromParts, hasClearContextPart } from '@shared/data/types/uiParts'
 import type { ModelMessage, UIMessage, UIMessageChunk } from 'ai'
+import { v7 as uuidv7 } from 'uuid'
 
 import { resolveMinContextWindow } from '../../contextBuild/resolveContextWindow'
 import { resolveInputRoom } from '../../contextBuild/resolveInputRoom'
@@ -48,7 +50,7 @@ import { applyTurnInputAttributes, startAiChildTurnSpan } from '../../observabil
 import { wrapSteerReminder } from '../../steerReminder'
 import { resolveModelTokenDialect, type TokenDialect } from '../../tokens/dialect'
 import type { AiStreamRequest } from '../../types'
-import { AiStreamAdmissionError } from '../admission'
+import { AiStreamAdmissionError, type DispatchCommandReceipt, type StreamIntent } from '../admission'
 import { PersistenceListener } from '../listeners/PersistenceListener'
 import { TraceFlushListener } from '../listeners/TraceFlushListener'
 import { MessageServiceBackend } from '../persistence/backends/MessageServiceBackend'
@@ -287,15 +289,21 @@ export class PersistentChatContextProvider implements ChatContextProvider {
       // with it — `prepareSteerContinuation` reads `userMessage.modelId`. Steer is single-model: if
       // multiple models were @-mentioned, only the first is used (multi-model steer is unsupported).
       const steerModelId = req.mentionedModelIds?.[0] ?? defaultModelId
-      const userMessage = messageService.create(req.topicId, {
-        role: 'user',
-        parentId: req.parentAnchorId,
-        data: { parts: req.userMessageParts },
-        status: 'success',
-        // User rows carry only `modelId` (read by steer-continuation); the author snapshot
-        // lives on the assistant reply, which is what the header renders.
-        modelId: steerModelId
-      })
+      const committed = application
+        .get('AiStreamManager')
+        .commitDispatchCommand(req.topicId, { kind: 'steer-inject' }, (receipt) => ({
+          receipt,
+          userMessage: messageService.create(req.topicId, {
+            role: 'user',
+            parentId: req.parentAnchorId,
+            data: { parts: req.userMessageParts },
+            status: 'success',
+            // User rows carry only `modelId` (read by steer-continuation); the author snapshot
+            // lives on the assistant reply, which is what the header renders.
+            modelId: steerModelId
+          })
+        }))
+      const { receipt, userMessage } = committed
 
       return {
         topicId: req.topicId,
@@ -304,7 +312,8 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         pendingSteerUserMessageId: userMessage.id,
         pendingSteerReasoningEffort: req.reasoningEffort,
         pendingSteerFastMode: req.fastMode === true,
-        reservedMessages: [toReservedUIMessage(userMessage)]
+        reservedMessages: [toReservedUIMessage(userMessage)],
+        receipt
       }
     }
 
@@ -312,7 +321,7 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     const isRegenerate = req.trigger === 'regenerate-message'
     const models = resolveModels(req.mentionedModelIds, defaultModelId)
     const liveGroupAppendMessageId = isRegenerate && ctx.hasLiveStream ? req.appendToLiveGroupMessageId : undefined
-    let liveGroupSourceAnchorMessageId: string | undefined
+    let dispatchIntent: StreamIntent = { kind: 'start', modelCount: models.length }
     const turnOptions: AssistantTurnOptions = {
       reasoningEffort: req.reasoningEffort,
       fastMode: req.fastMode === true
@@ -343,15 +352,15 @@ export class PersistentChatContextProvider implements ChatContextProvider {
       } catch {
         throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
       }
-      const admission = application.get('AiStreamManager').admitLiveExecutionChange(req.topicId, {
-        mode: 'append',
-        modelId: models[0].id,
-        targetMessageId: liveGroupAppendMessageId,
-        parentAnchorId,
-        siblingsGroupId: targetSiblingsGroupId
-      })
-      if (admission.mode === 'append-live') {
-        liveGroupSourceAnchorMessageId = admission.groupAnchorMessageId
+      dispatchIntent = {
+        kind: 'append-live',
+        change: {
+          mode: 'append',
+          modelId: models[0].id,
+          targetMessageId: liveGroupAppendMessageId,
+          parentAnchorId,
+          siblingsGroupId: targetSiblingsGroupId
+        }
       }
     } else if (isRegenerate && ctx.hasLiveStream) {
       // An ordinary regenerate while the topic is live would build placeholder rows that send()'s
@@ -361,21 +370,8 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         modelCount: models.length
       })
     }
-
-    if (liveGroupSourceAnchorMessageId && (!req.parentAnchorId || siblingsGroupId === undefined)) {
-      throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
-    }
-    const preparedLiveExecutionChange =
-      liveGroupSourceAnchorMessageId && req.parentAnchorId && siblingsGroupId !== undefined
-        ? {
-            mode: 'append' as const,
-            groupAnchorMessageId: liveGroupSourceAnchorMessageId,
-            parentAnchorId: req.parentAnchorId,
-            siblingsGroupId,
-            activateFallback: true
-          }
-        : undefined
     const assistantIdentity = resolveAssistantIdentity(assistantId)
+    const plannedUserMessageId = req.trigger === 'submit-message' ? (reservedBranchId ?? uuidv7()) : req.parentAnchorId
 
     // User message + N placeholders in one tx — SQLite rolls back on any failure.
     const userMessageInput =
@@ -389,6 +385,7 @@ export class PersistentChatContextProvider implements ChatContextProvider {
             } as const)
           : ({
               mode: 'create' as const,
+              id: plannedUserMessageId,
               dto: {
                 role: 'user' as const,
                 parentId: req.parentAnchorId,
@@ -404,25 +401,61 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     // here and the handoff to `send()` must end them explicitly or they leak.
     const containerTraceId = topicService.ensureTraceId(req.topicId)
     const turnRootSpans = startTurnRootSpans(req.topicId, req.trigger, models, containerTraceId)
+    let reservation:
+      | {
+          receipt: DispatchCommandReceipt
+          userMessage: SharedMessage
+          placeholders: SharedMessage[]
+        }
+      | undefined
     try {
-      const { userMessage, placeholders } = messageService.createUserMessageWithPlaceholders({
-        topicId: req.topicId,
-        userMessage: userMessageInput,
-        siblingsGroupId,
-        preserveActiveNode: Boolean(liveGroupSourceAnchorMessageId),
-        placeholders: turnRootSpans.map(({ model }) => ({
-          role: 'assistant',
-          data: { parts: [], turnOptions },
-          status: 'pending',
-          modelId: model.id,
-          messageSnapshot: buildAssistantMessageSnapshot(model, assistantIdentity)
-        }))
-      })
+      const contextSettingsOverride = resolveAssistantContextOverride(assistantId)
+      const manager = application.get('AiStreamManager')
+      const committed = manager.reserveDispatchCommand(req.topicId, dispatchIntent, models.length, (receipt) =>
+        messageService.createUserMessageWithPlaceholders({
+          topicId: req.topicId,
+          userMessage: userMessageInput,
+          siblingsGroupId,
+          activeNodeDecision: receipt.activeNodeDecision,
+          placeholders: turnRootSpans.map(({ model }) => ({
+            role: 'assistant',
+            data: { parts: [], turnOptions },
+            status: 'pending',
+            modelId: model.id,
+            messageSnapshot: buildAssistantMessageSnapshot(model, assistantIdentity)
+          }))
+        })
+      )
+      reservation = { receipt: committed.receipt, ...committed.value }
+      const { receipt, userMessage, placeholders } = reservation
 
       const shouldAutoNameInitialTurn = !isRegenerate && !req.parentAnchorId
       if (shouldAutoNameInitialTurn) {
         topicNamingService.maybeRenameFromFirstUserMessage(req.topicId, userMessage.id)
       }
+
+      const { messages: history, retainedContext } = await this.resolveCompactedHistory(
+        userMessage.id,
+        req.topicId,
+        models,
+        assistantId,
+        contextSettingsOverride,
+        toCompactionSink(subscriber)
+      )
+      const liveGroupSourceAnchorMessageId =
+        receipt.admission.mode === 'append-live' ? receipt.admission.groupAnchorMessageId : undefined
+      if (liveGroupSourceAnchorMessageId && (!req.parentAnchorId || siblingsGroupId === undefined)) {
+        throw new AiStreamAdmissionError(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
+      }
+      const preparedLiveExecutionChange =
+        liveGroupSourceAnchorMessageId && req.parentAnchorId && siblingsGroupId !== undefined
+          ? {
+              mode: 'append' as const,
+              groupAnchorMessageId: liveGroupSourceAnchorMessageId,
+              parentAnchorId: req.parentAnchorId,
+              siblingsGroupId
+            }
+          : undefined
 
       const assistantPlaceholders = turnRootSpans.map(({ model, span }, i) => ({
         model,
@@ -432,12 +465,12 @@ export class PersistentChatContextProvider implements ChatContextProvider {
 
       // 1 subscriber + N per-model persistence listeners. Auto-rename attaches
       // to the first backend only so it fires once for multi-model turns.
-      const contextSettingsOverride = resolveAssistantContextOverride(assistantId)
       const listeners: StreamListener[] = [subscriber]
+      const persistencePorts: PersistenceListener[] = []
       for (let i = 0; i < assistantPlaceholders.length; i++) {
         const { model, placeholder } = assistantPlaceholders[i]
         const attachAutoRename = shouldAutoNameInitialTurn && i === 0
-        listeners.push(
+        persistencePorts.push(
           new PersistenceListener({
             topicId: req.topicId,
             modelId: model.id,
@@ -455,23 +488,13 @@ export class PersistentChatContextProvider implements ChatContextProvider {
                     )
                   }
                 : undefined
-            }),
-            onPersistFailed: (error) =>
-              application.get('AiStreamManager').broadcastTopicError(req.topicId, model.id, error)
+            })
           })
         )
       }
-      listeners.push(new TraceFlushListener(req.topicId))
+      const cleanupPorts = [new TraceFlushListener(req.topicId)]
 
       // 7. Build per-model requests. The dispatcher runs `manager.send` itself.
-      const { messages: history, retainedContext } = await this.resolveCompactedHistory(
-        userMessage.id,
-        req.topicId,
-        assistantPlaceholders.map((p) => p.model),
-        assistantId,
-        contextSettingsOverride,
-        toCompactionSink(subscriber)
-      )
       const knowledgeBaseIds = getKnowledgeBaseIdsFromParts(userMessage.data.parts ?? [])
       const models_ = assistantPlaceholders.map(({ model, placeholder, rootSpan }) => ({
         modelId: model.id,
@@ -503,12 +526,30 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         topicId: req.topicId,
         models: models_,
         listeners,
+        persistencePorts,
+        cleanupPorts,
         reservedMessages: [userMessage, ...placeholders].map(toReservedUIMessage),
         siblingsGroupId,
         liveExecutionChange: preparedLiveExecutionChange,
-        preserveActiveNode: Boolean(liveGroupAppendMessageId)
+        receipt
       }
     } catch (error) {
+      if (reservation) {
+        const serialized =
+          error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack ?? null }
+            : { name: 'Error', message: String(error), stack: null }
+        application.get('AiStreamManager').failDispatchReservation(
+          reservation.receipt,
+          req.topicId,
+          serialized,
+          () => messageService.markMessagesError(reservation?.placeholders.map((message) => message.id) ?? []),
+          turnRootSpans.map(({ model }, index) => ({
+            modelId: model.id,
+            anchorMessageId: reservation?.placeholders[index].id ?? ''
+          }))
+        )
+      }
       endTurnRootSpansWithError(turnRootSpans, error)
       throw error
     }
@@ -538,13 +579,6 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     const [model] = resolveModels([targetModelId], targetModelId)
     const compatibleSiblingsGroupId = target.siblingsGroupId > 0 ? target.siblingsGroupId : undefined
     const manager = application.get('AiStreamManager')
-    await manager.awaitExecutionRetry(
-      req.topicId,
-      targetModelId,
-      target.id,
-      req.parentAnchorId,
-      compatibleSiblingsGroupId
-    )
     const turnOptions: AssistantTurnOptions = {
       reasoningEffort: req.reasoningEffort ?? target.data.turnOptions?.reasoningEffort,
       fastMode: req.fastMode ?? target.data.turnOptions?.fastMode ?? false
@@ -553,8 +587,25 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     const containerTraceId = topicService.ensureTraceId(req.topicId)
     const turnRootSpans = startTurnRootSpans(req.topicId, req.trigger, [model], containerTraceId)
     const [{ span: rootSpan }] = turnRootSpans
+    const retryIntent = {
+      kind: 'replace-live' as const,
+      change: {
+        mode: 'replace' as const,
+        modelId: targetModelId,
+        anchorMessageId: target.id,
+        parentAnchorId: req.parentAnchorId,
+        siblingsGroupId: compatibleSiblingsGroupId
+      }
+    }
+    let reservation: { receipt: DispatchCommandReceipt; resetMessage: SharedMessage } | undefined
 
     try {
+      await manager.awaitDispatchCommandReceipt(req.topicId, retryIntent)
+      const committed = manager.reserveDispatchCommand(req.topicId, retryIntent, 1, () =>
+        messageService.resetAssistantForRetry(target.id)
+      )
+      reservation = { receipt: committed.receipt, resetMessage: committed.value }
+
       const { messages: history, retainedContext } = await this.resolveCompactedHistory(
         parent.id,
         req.topicId,
@@ -581,23 +632,9 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         messages: request.messages
       })
 
-      // Context preparation can outlive the original sibling turn. Re-admit against the exact
-      // model+anchor immediately before the synchronous reset/dispatch handoff, so an unrelated
-      // newer live turn cannot leave this historical row reset to pending without owning it.
-      const admission = await manager.awaitExecutionRetry(
-        req.topicId,
-        targetModelId,
-        target.id,
-        req.parentAnchorId,
-        compatibleSiblingsGroupId
-      )
-
-      // Reset only after all async context preparation and the final admission succeed. This atomic
-      // update deliberately does not write topic.activeNodeId, so retrying an off-path branch cannot
-      // activate it.
-      const resetMessage = messageService.resetAssistantForRetry(target.id)
-      const listeners: StreamListener[] = [
-        subscriber,
+      const { receipt, resetMessage } = reservation
+      const listeners: StreamListener[] = [subscriber]
+      const persistencePorts = [
         new PersistenceListener({
           topicId: req.topicId,
           modelId: model.id,
@@ -605,38 +642,46 @@ export class PersistentChatContextProvider implements ChatContextProvider {
             assistantMessageId: target.id,
             turnOptions,
             contextSettingsOverride
-          }),
-          onPersistFailed: (error) =>
-            application.get('AiStreamManager').broadcastTopicError(req.topicId, model.id, error)
-        }),
-        new TraceFlushListener(req.topicId)
+          })
+        })
       ]
 
       return {
         topicId: req.topicId,
         models: [{ modelId: model.id, request, seedFromEmpty: true, rootSpan }],
         listeners,
+        persistencePorts,
+        cleanupPorts: [new TraceFlushListener(req.topicId)],
         reservedMessages: [toReservedUIMessage(resetMessage)],
         siblingsGroupId: target.siblingsGroupId || undefined,
         liveExecutionChange:
-          admission.mode === 'replace-live'
+          receipt.admission.mode === 'replace-live'
             ? {
                 mode: 'replace',
                 parentAnchorId: req.parentAnchorId,
                 siblingsGroupId: compatibleSiblingsGroupId
               }
-            : admission.mode === 'append-live'
+            : receipt.admission.mode === 'append-live'
               ? {
                   mode: 'append',
-                  groupAnchorMessageId: admission.groupAnchorMessageId,
+                  groupAnchorMessageId: receipt.admission.groupAnchorMessageId,
                   parentAnchorId: req.parentAnchorId,
-                  siblingsGroupId: target.siblingsGroupId,
-                  activateFallback: false
+                  siblingsGroupId: target.siblingsGroupId
                 }
               : undefined,
-        preserveActiveNode: true
+        receipt
       }
     } catch (error) {
+      if (reservation) {
+        const serialized = serializeError(error)
+        manager.failDispatchReservation(
+          reservation.receipt,
+          req.topicId,
+          serialized,
+          () => messageService.markMessagesError([target.id]),
+          [{ modelId: model.id, anchorMessageId: target.id }]
+        )
+      }
       endTurnRootSpansWithError(turnRootSpans, error)
       throw error
     }
@@ -677,30 +722,18 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     const containerTraceId = topicService.ensureTraceId(req.topicId)
     const turnRootSpans = startTurnRootSpans(req.topicId, req.trigger, [model], containerTraceId)
     const [{ span: rootSpan }] = turnRootSpans
+    const manager = application.get('AiStreamManager')
+    const continueIntent = { kind: 'continue-conversation' as const, anchorMessageId: anchor.id }
+    let receipt: DispatchCommandReceipt | undefined
     try {
-      messageService.update(req.parentAnchorId, {
-        data: { ...anchor.data, parts: updatedParts },
-        status: 'pending'
-      })
-
       const contextSettingsOverride = resolveAssistantContextOverride(assistantId)
-      const listeners: StreamListener[] = [
-        subscriber,
-        new PersistenceListener({
-          topicId: req.topicId,
-          modelId: model.id,
-          backend: new MessageServiceBackend({
-            assistantMessageId: anchor.id,
-            turnOptions: anchor.data.turnOptions,
-            contextSettingsOverride
-          }),
-          onPersistFailed: (error) =>
-            application.get('AiStreamManager').broadcastTopicError(req.topicId, model.id, error)
-        }),
-        new TraceFlushListener(req.topicId)
-      ]
-
-      const { messages: history, retainedContext } = await this.resolveCompactedHistory(
+      receipt = manager.reserveDispatchCommand(req.topicId, continueIntent, 1, () =>
+        messageService.update(req.parentAnchorId, {
+          data: { ...anchor.data, parts: updatedParts },
+          status: 'pending'
+        })
+      ).receipt
+      const { messages: storedHistory, retainedContext } = await this.resolveCompactedHistory(
         anchor.id,
         req.topicId,
         [model],
@@ -708,6 +741,21 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         contextSettingsOverride,
         toCompactionSink(subscriber)
       )
+      const history = storedHistory.map((message) =>
+        message.id === anchor.id ? ({ ...message, parts: updatedParts } as CherryUIMessage) : message
+      )
+      const listeners: StreamListener[] = [subscriber]
+      const persistencePorts = [
+        new PersistenceListener({
+          topicId: req.topicId,
+          modelId: model.id,
+          backend: new MessageServiceBackend({
+            assistantMessageId: anchor.id,
+            turnOptions: anchor.data.turnOptions,
+            contextSettingsOverride
+          })
+        })
+      ]
       return {
         topicId: req.topicId,
         models: [
@@ -729,9 +777,21 @@ export class PersistentChatContextProvider implements ChatContextProvider {
           }
         ],
         listeners,
-        siblingsGroupId: undefined
+        persistencePorts,
+        cleanupPorts: [new TraceFlushListener(req.topicId)],
+        siblingsGroupId: undefined,
+        receipt
       }
     } catch (error) {
+      if (receipt) {
+        manager.failDispatchReservation(
+          receipt,
+          req.topicId,
+          serializeError(error),
+          () => messageService.markMessagesError([anchor.id]),
+          [{ modelId: model.id, anchorMessageId: anchor.id }]
+        )
+      }
       endTurnRootSpansWithError(turnRootSpans, error)
       throw error
     }
@@ -766,39 +826,27 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     const containerTraceId = topicService.ensureTraceId(req.topicId)
     const turnRootSpans = startTurnRootSpans(req.topicId, req.trigger, [model], containerTraceId)
     const [{ span: rootSpan }] = turnRootSpans
+    const manager = application.get('AiStreamManager')
+    let reservation: { receipt: DispatchCommandReceipt; placeholder: SharedMessage } | undefined
     try {
-      const { placeholders } = messageService.createUserMessageWithPlaceholders({
-        topicId: req.topicId,
-        userMessage: { mode: 'existing', id: req.userMessageId },
-        placeholders: [
-          {
-            role: 'assistant',
-            data: { parts: [], turnOptions },
-            status: 'pending',
-            modelId: model.id,
-            messageSnapshot
-          }
-        ]
-      })
-      const placeholder = placeholders[0]
-
       const contextSettingsOverride = resolveAssistantContextOverride(assistantId)
-      const listeners: StreamListener[] = [
-        subscriber,
-        new PersistenceListener({
+      const committed = manager.reserveDispatchCommand(req.topicId, { kind: 'steer-continuation' }, 1, (receipt) =>
+        messageService.createUserMessageWithPlaceholders({
           topicId: req.topicId,
-          modelId: model.id,
-          backend: new MessageServiceBackend({
-            assistantMessageId: placeholder.id,
-            turnOptions,
-            contextSettingsOverride
-          }),
-          onPersistFailed: (error) =>
-            application.get('AiStreamManager').broadcastTopicError(req.topicId, model.id, error)
-        }),
-        new TraceFlushListener(req.topicId)
-      ]
-
+          userMessage: { mode: 'existing', id: req.userMessageId },
+          activeNodeDecision: receipt.activeNodeDecision,
+          placeholders: [
+            {
+              role: 'assistant',
+              data: { parts: [], turnOptions },
+              status: 'pending',
+              modelId: model.id,
+              messageSnapshot
+            }
+          ]
+        })
+      )
+      reservation = { receipt: committed.receipt, placeholder: committed.value.placeholders[0] }
       const { messages: compactedHistory, retainedContext } = await this.resolveCompactedHistory(
         req.userMessageId,
         req.topicId,
@@ -808,6 +856,19 @@ export class PersistentChatContextProvider implements ChatContextProvider {
         toCompactionSink(subscriber)
       )
       const history = withSteerReminder(compactedHistory)
+      const { receipt, placeholder } = reservation
+      const listeners: StreamListener[] = [subscriber]
+      const persistencePorts = [
+        new PersistenceListener({
+          topicId: req.topicId,
+          modelId: model.id,
+          backend: new MessageServiceBackend({
+            assistantMessageId: placeholder.id,
+            turnOptions,
+            contextSettingsOverride
+          })
+        })
+      ]
       return {
         topicId: req.topicId,
         models: [
@@ -828,9 +889,21 @@ export class PersistentChatContextProvider implements ChatContextProvider {
           }
         ],
         listeners,
-        reservedMessages: [toReservedUIMessage(placeholder)]
+        persistencePorts,
+        cleanupPorts: [new TraceFlushListener(req.topicId)],
+        reservedMessages: [toReservedUIMessage(placeholder)],
+        receipt
       }
     } catch (error) {
+      if (reservation) {
+        manager.failDispatchReservation(
+          reservation.receipt,
+          req.topicId,
+          serializeError(error),
+          () => messageService.markMessagesError([reservation?.placeholder.id ?? '']),
+          [{ modelId: model.id, anchorMessageId: reservation.placeholder.id }]
+        )
+      }
       endTurnRootSpansWithError(turnRootSpans, error)
       throw error
     }
@@ -888,17 +961,18 @@ export class PersistentChatContextProvider implements ChatContextProvider {
    *    compacted view. The tree is never structurally mutated; only a column is set.
    */
   private async resolveCompactedHistory(
-    anchorMessageId: string,
+    anchorMessageId: string | undefined,
     topicId: string,
     models: Model[],
     assistantId: string | undefined,
     assistantContextOverride?: ContextSettingsOverride | null,
     /** Reports the turn-start fold to the UI; absent when there is no subscriber. */
-    compactionSink?: CompactionSink
+    compactionSink?: CompactionSink,
+    tailRows: readonly CompactionRow[] = []
   ): Promise<{ messages: CherryUIMessage[]; retainedContext: RetainedContext }> {
     // Raw path from root → anchor, preserving all Message fields (including compactionSummary).
     // getPathToNode is synchronous (better-sqlite3, main #16626) — no await.
-    const messagePath = messageService.getPathToNode(anchorMessageId)
+    const messagePath = anchorMessageId ? messageService.getPathToNode(anchorMessageId) : []
     const lastClearIndex = messagePath.findLastIndex((message) => hasClearContextPart(message.data.parts))
     const rawMsgs = messagePath.slice(lastClearIndex + 1)
     // Capability state from the RAW path: compaction folds file parts and tool
@@ -907,9 +981,12 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     // fs_read for folded persisted outputs. `rawUI` is mapped ONCE and sliced
     // for the manifest prefixes below — handle dedup is a left-to-right fold,
     // so a slice's handles match the full pass only when both share this array.
-    const rawUI = rawMsgs.map((m) => ({ parts: m.data.parts ?? [] }) as UIMessage)
+    const rawUI = [
+      ...rawMsgs.map((m) => ({ parts: m.data.parts ?? [] }) as UIMessage),
+      ...tailRows.map((row) => ({ parts: row.parts }) as UIMessage)
+    ]
     const retainedContext = collectRetainedContext(rawUI)
-    const rows = rawMsgs.map((m) => this.toRow(m))
+    const rows = [...rawMsgs.map((m) => this.toRow(m)), ...tailRows]
     // Manifest handles cover ONLY the rows folded behind the boundary: live
     // attachments still ride served messages as file parts, and scoping the
     // manifest to the folded prefix makes the summary-row bytes a pure
@@ -930,7 +1007,7 @@ export class PersistentChatContextProvider implements ChatContextProvider {
     // read_file / fs_read access to whatever slid out of it.
     const retainedForWindow = (windowed: CompactionRow[]): RetainedContext => {
       const servedIds = new Set(windowed.map((r) => r.id))
-      return collectRetainedContext(rawUI.filter((_, i) => servedIds.has(rawMsgs[i].id)))
+      return collectRetainedContext(rawUI.filter((_, i) => servedIds.has(rows[i].id)))
     }
 
     const { contextSettings, compressionModel } = await resolveRequestContextSettings(

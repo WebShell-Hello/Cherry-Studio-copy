@@ -110,14 +110,12 @@ export class TemporaryChatContextProvider implements ChatContextProvider {
     const history = applyMaxMessagesWindow(fullHistory, contextSettings.maxMessages)
 
     const messageId = uuidv7()
-    const listeners: StreamListener[] = [
-      subscriber,
+    const listeners: StreamListener[] = [subscriber]
+    const persistencePorts = [
       new PersistenceListener({
         topicId: req.topicId,
         modelId: model.id,
-        backend: new TemporaryChatBackend({ topicId: req.topicId, messageId, modelId: model.id, messageSnapshot }),
-        onPersistFailed: (error) =>
-          void subscriber.onError({ error, status: 'error', modelId: model.id, isTopicDone: true })
+        backend: new TemporaryChatBackend({ topicId: req.topicId, messageId, modelId: model.id, messageSnapshot })
       })
     ]
 
@@ -136,7 +134,8 @@ export class TemporaryChatContextProvider implements ChatContextProvider {
     return {
       topicId: req.topicId,
       models: [{ modelId: model.id, request: streamRequest }],
-      listeners
+      listeners,
+      persistencePorts
     }
   }
 }

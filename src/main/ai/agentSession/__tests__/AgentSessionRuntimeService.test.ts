@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } fr
 
 const mocks = vi.hoisted(() => ({
   saveMessage: vi.fn(),
+  settlePendingAssistantMessage: vi.fn(),
   replaceMessageParts: vi.fn(),
   getSessionMessage: vi.fn(),
   applyToolApprovalDecision: vi.fn(),
@@ -20,9 +21,9 @@ const mocks = vi.hoisted(() => ({
   abortStream: vi.fn(),
   suspendUnadmittedRuntimeTurn: vi.fn().mockResolvedValue(undefined),
   pauseRuntimeTurn: vi.fn(),
-  broadcastTopicError: vi.fn(),
   resolveToolApproval: vi.fn(),
-  terminateHeldTopicStream: vi.fn(),
+  failTopicContinuation: vi.fn(),
+  failTopicContinuationWhenReady: vi.fn(),
   cacheSetShared: vi.fn(),
   cacheGetShared: vi.fn(),
   cacheDeleteShared: vi.fn(),
@@ -48,6 +49,7 @@ vi.mock('@data/services/AgentService', () => ({
 vi.mock('@data/services/AgentSessionMessageService', () => ({
   agentSessionMessageService: {
     saveMessage: mocks.saveMessage,
+    settlePendingAssistantMessage: mocks.settlePendingAssistantMessage,
     replaceMessageParts: mocks.replaceMessageParts,
     getSessionMessage: mocks.getSessionMessage,
     applyToolApprovalDecision: mocks.applyToolApprovalDecision,
@@ -112,8 +114,8 @@ function terminalListener(handle: { listeners: any[] }) {
   return listener
 }
 
-function persistenceListener(handle: { listeners: any[] }) {
-  const listener = handle.listeners.find((item) => String(item.id).startsWith('persistence:agents-db:'))
+function persistenceListener(handle: { persistencePorts: any[] }) {
+  const listener = handle.persistencePorts.find((item) => String(item.id).startsWith('persistence:agents-db:'))
   if (!listener) throw new Error('persistence listener missing')
   return listener
 }
@@ -231,6 +233,7 @@ describe('AgentSessionRuntimeService', () => {
       ...message,
       id: message.id ?? 'generated-message-id'
     }))
+    mocks.settlePendingAssistantMessage.mockReturnValue(true)
     mocks.getSessionMessage.mockReturnValue({
       id: 'assistant-1',
       role: 'assistant',
@@ -262,9 +265,10 @@ describe('AgentSessionRuntimeService', () => {
           abort: mocks.abortStream,
           suspendUnadmittedRuntimeTurn: mocks.suspendUnadmittedRuntimeTurn,
           pauseRuntimeTurn: mocks.pauseRuntimeTurn,
-          broadcastTopicError: mocks.broadcastTopicError,
+          reconcileCrashRecovery: (_count: number, persist: () => void) => persist(),
           resolveToolApproval: mocks.resolveToolApproval,
-          terminateHeldTopicStream: mocks.terminateHeldTopicStream
+          failTopicContinuation: mocks.failTopicContinuation,
+          failTopicContinuationWhenReady: mocks.failTopicContinuationWhenReady
         }
       }
       if (name === 'CacheService')
@@ -357,6 +361,36 @@ describe('AgentSessionRuntimeService', () => {
     await (service as unknown as { onStop(): Promise<void> }).onStop()
 
     expect(mocks.abortStream).toHaveBeenCalledWith('agent-session:session-1', 'agent-session-runtime-stop')
+  })
+
+  it('settles and waits for a runtime-owned placeholder during clean shutdown', async () => {
+    const traceRefresh = createDeferred<void>()
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    entry.connection = {
+      events: [],
+      close: vi.fn(),
+      refreshTraceContext: vi.fn(() => traceRefresh.promise)
+    }
+    setSteerTransition(entry, [{ message: userMessage('user-2'), systemReminder: true }])
+    const launch = (service as any).startContinuationTurn(entry)
+    await vi.waitFor(() => expect(entry.runtimeState.execution.continuationTurn).toBeDefined())
+    const continuationTurn = entry.runtimeState.execution.continuationTurn
+
+    await (service as unknown as { onStop(): Promise<void> }).onStop()
+
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      messageId: continuationTurn.assistantMessageId,
+      status: 'paused',
+      data: { parts: [] }
+    })
+    expect(service.inspect('session-1')).toBeUndefined()
+
+    traceRefresh.resolve()
+    await launch
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
   })
 
   describe('isSessionBusy — inter-turn drain window (issue ①)', () => {
@@ -1137,16 +1171,274 @@ describe('AgentSessionRuntimeService', () => {
     const service = new AgentSessionRuntimeService()
     const handle = service.beginTurn(baseTurnInput)
 
-    expect(service.abortPendingTurn('session-1', 'user-requested')).toBe(true)
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
     expect(handle.abortController.signal.aborted).toBe(true)
     expect(handle.abortController.signal.reason).toBe('user-requested')
+  })
+
+  it('cancels a queued continuation before its scheduled launch can create a turn', async () => {
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn(baseTurnInput)
+    service.enqueueUserMessage('session-1', userMessage('user-2'))
+    terminalListener(handle).onDone()
+
+    expect(getEntry(service).runtimeState.launch).toEqual({ kind: 'scheduled', target: 'queued-turn' })
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    expect(service.inspect('session-1')).toBeUndefined()
+
+    await Promise.resolve()
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+  })
+
+  it('drops queued follow-ups when aborting a live turn', () => {
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn(baseTurnInput)
+    service.enqueueUserMessage('session-1', userMessage('user-2'))
+
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    expect(handle.abortController.signal.aborted).toBe(true)
+    expect(service.inspect('session-1')?.pendingMessageCount).toBe(0)
+  })
+
+  it('settles and invalidates an A2 placeholder stopped during trace refresh', async () => {
+    const traceRefresh = createDeferred<void>()
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const connection = {
+      events: [],
+      close: vi.fn(),
+      refreshTraceContext: vi.fn(() => traceRefresh.promise)
+    }
+    entry.connection = connection
+    setSteerTransition(entry, [{ message: userMessage('user-2'), systemReminder: true }])
+
+    const launch = (service as any).startContinuationTurn(entry)
+    await vi.waitFor(() => expect(entry.runtimeState.execution.continuationTurn).toBeDefined())
+    const continuationTurn = entry.runtimeState.execution.continuationTurn
+
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    expect(continuationTurn.abortController.signal.aborted).toBe(true)
+    expect(handle.abortController.signal.aborted).toBe(true)
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenLastCalledWith({
+      sessionId: 'session-1',
+      messageId: continuationTurn.assistantMessageId,
+      status: 'paused',
+      data: { parts: [] }
+    })
+
+    traceRefresh.resolve()
+    await launch
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+  })
+
+  it('settles a detached deferred placeholder before Stop invalidates its launch', async () => {
+    const suspended = createDeferred<void>()
+    mocks.suspendUnadmittedRuntimeTurn.mockImplementationOnce(() => suspended.promise)
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const deferredTurn = entry.currentTurn
+    ;(service as any).applyRuntimeStateEvent(entry, {
+      type: 'autonomous-turn-state',
+      state: 'started',
+      deferCurrentTurn: true
+    })
+    ;(service as any).deferUnadmittedTurnForReceiveOnly(entry, deferredTurn)
+
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenLastCalledWith({
+      sessionId: 'session-1',
+      messageId: 'assistant-1',
+      status: 'paused',
+      data: { parts: [] }
+    })
+
+    suspended.resolve()
+    await suspended.promise
+    await Promise.resolve()
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+  })
+
+  it('invalidates a deferred launch and retries its paused write after storage recovers', async () => {
+    const suspended = createDeferred<void>()
+    mocks.suspendUnadmittedRuntimeTurn.mockImplementationOnce(() => suspended.promise)
+    mocks.settlePendingAssistantMessage
+      .mockImplementationOnce(() => {
+        throw new Error('database unavailable')
+      })
+      .mockReturnValue(true)
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const deferredTurn = entry.currentTurn
+    ;(service as any).applyRuntimeStateEvent(entry, {
+      type: 'autonomous-turn-state',
+      state: 'started',
+      deferCurrentTurn: true
+    })
+    ;(service as any).deferUnadmittedTurnForReceiveOnly(entry, deferredTurn)
+
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(service.hasBusySessions()).toBe(true)
+
+    suspended.resolve()
+    await suspended.promise
+    await Promise.resolve()
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+
+    await service.retryBlockedRuntimeTerminalPersistence()
+    expect(service.hasBusySessions()).toBe(false)
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenLastCalledWith({
+      sessionId: 'session-1',
+      messageId: 'assistant-1',
+      status: 'paused',
+      data: { parts: [] }
+    })
+  })
+
+  it('reports a quiesced terminal recovery as a straggler and retries on release', async () => {
+    const suspended = createDeferred<void>()
+    mocks.suspendUnadmittedRuntimeTurn.mockImplementationOnce(() => suspended.promise)
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const deferredTurn = entry.currentTurn
+    ;(service as any).applyRuntimeStateEvent(entry, {
+      type: 'autonomous-turn-state',
+      state: 'started',
+      deferCurrentTurn: true
+    })
+    ;(service as any).deferUnadmittedTurnForReceiveOnly(entry, deferredTurn)
+    const hold = service.pause('backup')
+
+    service.abortPendingTurn('session-1', 'user-requested')
+    expect(mocks.settlePendingAssistantMessage).not.toHaveBeenCalled()
+    await expect(service.drainInFlight({ timeoutMs: 10 })).resolves.toEqual({
+      stragglerIds: ['runtime-terminal:session-1:assistant-1']
+    })
+
+    hold.dispose()
+    await vi.waitFor(() => expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledOnce())
+    expect(service.hasBusySessions()).toBe(false)
+    suspended.resolve()
+  })
+
+  it('keeps buffered continuation output when Stop owns the pending A2 row', async () => {
+    const traceRefresh = createDeferred<void>()
+    const service = new AgentSessionRuntimeService()
+    const source = service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    entry.connection = {
+      events: [],
+      close: vi.fn(),
+      refreshTraceContext: vi.fn(() => traceRefresh.promise)
+    }
+    setSteerTransition(
+      entry,
+      [{ message: userMessage('user-2'), systemReminder: true }],
+      [
+        { type: 'text-start', id: 'text-1' },
+        { type: 'text-delta', id: 'text-1', delta: 'partial continuation' }
+      ]
+    )
+
+    const launch = (service as any).startContinuationTurn(entry)
+    await vi.waitFor(() => expect(entry.runtimeState.execution.continuationTurn).toBeDefined())
+    const continuationTurn = entry.runtimeState.execution.continuationTurn
+    entry.lastResumeToken = 'runtime-resume-token'
+    source.abortController.signal.addEventListener('abort', () => void service.closeSession('session-1'), {
+      once: true
+    })
+
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
+    await vi.waitFor(() =>
+      expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
+        sessionId: 'session-1',
+        messageId: continuationTurn.assistantMessageId,
+        runtimeResumeToken: 'runtime-resume-token',
+        status: 'paused',
+        data: {
+          parts: expect.arrayContaining([expect.objectContaining({ type: 'text', text: 'partial continuation' })])
+        }
+      })
+    )
+
+    traceRefresh.resolve()
+    await launch
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+  })
+
+  it('retains runtime ownership when startRuntimeTurn throws synchronously', async () => {
+    mocks.startRuntimeTurn.mockImplementationOnce(() => {
+      throw new Error('handoff failed')
+    })
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn(baseTurnInput)
+    service.enqueueUserMessage('session-1', userMessage('user-2'))
+
+    terminalListener(handle).onDone()
+
+    await vi.waitFor(() =>
+      expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
+        sessionId: 'session-1',
+        messageId: 'generated-message-id',
+        status: 'error',
+        data: { parts: [] }
+      })
+    )
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(mocks.failTopicContinuationWhenReady).toHaveBeenCalledWith(
+      'agent-session:session-1',
+      baseTurnInput.modelId,
+      expect.objectContaining({ message: 'handoff failed' }),
+      expect.any(Promise)
+    )
+  })
+
+  it('preserves an error outcome when Stop releases a blocked handoff recovery', async () => {
+    const failure = new Error('handoff failed')
+    mocks.startRuntimeTurn.mockImplementationOnce(() => {
+      throw failure
+    })
+    mocks.settlePendingAssistantMessage
+      .mockImplementationOnce(() => {
+        throw new Error('database unavailable')
+      })
+      .mockReturnValue(true)
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn(baseTurnInput)
+    service.enqueueUserMessage('session-1', userMessage('user-2'))
+
+    terminalListener(handle).onDone()
+    await vi.waitFor(() => expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledOnce())
+
+    const stopped = service.abortPendingTurn('session-1', 'user-requested')
+    expect(stopped).toMatchObject({
+      handled: true,
+      terminalOutcome: { outcome: 'error', error: expect.objectContaining({ message: failure.message }) }
+    })
+    await stopped.terminalReady
+    await Promise.resolve()
+    await service.retryBlockedRuntimeTerminalPersistence()
+
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledTimes(2)
+    expect(mocks.failTopicContinuationWhenReady).toHaveBeenCalledWith(
+      'agent-session:session-1',
+      baseTurnInput.modelId,
+      expect.objectContaining({ message: failure.message }),
+      expect.any(Promise)
+    )
   })
 
   it('does not reuse an aborted controller for a later turn', () => {
     const service = new AgentSessionRuntimeService()
     const first = service.beginTurn(baseTurnInput)
 
-    expect(service.abortPendingTurn('session-1', 'user-requested')).toBe(true)
+    expect(service.abortPendingTurn('session-1', 'user-requested').handled).toBe(true)
     void terminalListener(first).onPaused({ status: 'paused', isTopicDone: true })
 
     const second = service.beginTurn({
@@ -1528,6 +1820,67 @@ describe('AgentSessionRuntimeService', () => {
     expect(service.inspect('session-1')).toBeUndefined()
     expect(connect).toHaveBeenCalledTimes(1)
     await reader.cancel().catch(() => undefined)
+  })
+
+  it('settles a detached deferred placeholder when a model clear invalidates the session', async () => {
+    const suspended = createDeferred<void>()
+    mocks.suspendUnadmittedRuntimeTurn.mockImplementationOnce(() => suspended.promise)
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const deferredTurn = entry.currentTurn
+    ;(service as any).applyRuntimeStateEvent(entry, {
+      type: 'autonomous-turn-state',
+      state: 'started',
+      deferCurrentTurn: true
+    })
+    ;(service as any).deferUnadmittedTurnForReceiveOnly(entry, deferredTurn)
+
+    await (service as any).handleAgentUpdated('agent-1', { model: null }, { id: 'agent-1', model: null })
+
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      messageId: 'assistant-1',
+      status: 'paused',
+      data: { parts: [] }
+    })
+
+    suspended.resolve()
+    await suspended.promise
+    await Promise.resolve()
+    expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
+  })
+
+  it('settles a detached deferred placeholder when an invalid reconcile invalidates the session', async () => {
+    const suspended = createDeferred<void>()
+    mocks.suspendUnadmittedRuntimeTurn.mockImplementationOnce(() => suspended.promise)
+    const service = new AgentSessionRuntimeService()
+    service.beginTurn({ ...baseTurnInput, userMessage: userMessage('user-1') })
+    const entry = getEntry(service)
+    const deferredTurn = entry.currentTurn
+    ;(service as any).applyRuntimeStateEvent(entry, {
+      type: 'autonomous-turn-state',
+      state: 'started',
+      deferCurrentTurn: true
+    })
+    ;(service as any).deferUnadmittedTurnForReceiveOnly(entry, deferredTurn)
+    entry.connection = { close: vi.fn(), send: vi.fn(), events: [], reconcile: vi.fn().mockResolvedValue('invalid') }
+
+    await (service as any).handleAgentUpdated(
+      'agent-1',
+      { instructions: 'be terse' },
+      { id: 'agent-1', model: baseTurnInput.modelId }
+    )
+
+    expect(service.inspect('session-1')).toBeUndefined()
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      messageId: 'assistant-1',
+      status: 'paused',
+      data: { parts: [] }
+    })
+    suspended.resolve()
   })
 
   it('keeps the live connection across a steer roll when the agent model changes mid-roll', async () => {
@@ -2049,6 +2402,26 @@ describe('AgentSessionRuntimeService', () => {
       status: 'active',
       lastTerminalStatus: undefined
     })
+  })
+
+  it('advances an errored turn when the topic stays open for queued Agent work', () => {
+    const service = new AgentSessionRuntimeService()
+    const handle = service.beginTurn(baseTurnInput)
+    service.enqueueUserMessage('session-1', userMessage('user-2'))
+
+    terminalListener(handle).onError({
+      status: 'error',
+      isTopicDone: false,
+      error: { name: 'Error', message: 'model failed', stack: null }
+    })
+
+    expect(service.inspect('session-1')).toMatchObject({
+      status: 'active',
+      pendingMessageCount: 1,
+      lastTerminalStatus: 'error'
+    })
+    expect(getEntry(service).runtimeState.launch).toEqual({ kind: 'scheduled', target: 'queued-turn' })
+    service.abortPendingTurn('session-1', 'test-cleanup')
   })
 
   // Background work outlives its turn, so drivers report a normalized session-scoped snapshot.
@@ -3033,16 +3406,13 @@ describe('AgentSessionRuntimeService', () => {
       finalMessage: { id: 'assistant-1', role: 'assistant', parts: [{ type: 'text', text: 'hi' }] }
     })
 
-    expect(mocks.saveMessage).toHaveBeenCalledWith({
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
       sessionId: 'session-1',
+      messageId: 'assistant-1',
       runtimeResumeToken: 'resume-1',
-      message: {
-        id: 'assistant-1',
-        role: 'assistant',
-        status: 'success',
-        data: { parts: [{ type: 'text', text: 'hi' }] },
-        modelId: 'claude-code::claude-sonnet-4-5'
-      }
+      status: 'success',
+      data: { parts: [{ type: 'text', text: 'hi' }] },
+      modelId: 'claude-code::claude-sonnet-4-5'
     })
     expect(mocks.maybeRenameAgentSession).toHaveBeenCalledWith('agent-1', 'session-1', 'hello', {
       id: 'assistant-1',
@@ -3075,16 +3445,13 @@ describe('AgentSessionRuntimeService', () => {
       finalMessage: undefined
     })
 
-    expect(mocks.saveMessage).toHaveBeenCalledWith({
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
       sessionId: 'session-1',
+      messageId: 'assistant-1',
       runtimeResumeToken: 'resume-1',
-      message: {
-        id: 'assistant-1',
-        role: 'assistant',
-        status: 'paused',
-        data: { parts: [] },
-        modelId: 'claude-code::claude-sonnet-4-5'
-      }
+      status: 'paused',
+      data: { parts: [] },
+      modelId: 'claude-code::claude-sonnet-4-5'
     })
   })
 
@@ -4602,16 +4969,13 @@ describe('AgentSessionRuntimeService', () => {
       finalMessage: { id: 'assistant-1', role: 'assistant', parts: [] }
     })
 
-    expect(mocks.saveMessage).toHaveBeenCalledWith({
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
       sessionId: 'session-1',
+      messageId: 'assistant-1',
       runtimeResumeToken: 'resume-init',
-      message: {
-        id: 'assistant-1',
-        role: 'assistant',
-        status: 'error',
-        data: { parts: [{ type: 'data-error', data: { name: 'Error', message: 'boom' } }] },
-        modelId: 'claude-code::claude-sonnet-4-5'
-      }
+      status: 'error',
+      data: { parts: [{ type: 'data-error', data: { name: 'Error', message: 'boom' } }] },
+      modelId: 'claude-code::claude-sonnet-4-5'
     })
   })
 
@@ -4631,15 +4995,12 @@ describe('AgentSessionRuntimeService', () => {
       finalMessage: { id: 'assistant-1', role: 'assistant', parts: [] }
     })
 
-    expect(mocks.saveMessage).toHaveBeenCalledWith({
+    expect(mocks.settlePendingAssistantMessage).toHaveBeenCalledWith({
       sessionId: 'session-1',
-      message: {
-        id: 'assistant-1',
-        role: 'assistant',
-        status: 'success',
-        data: { parts: [] },
-        modelId: 'claude-code::claude-sonnet-4-5'
-      }
+      messageId: 'assistant-1',
+      status: 'success',
+      data: { parts: [] },
+      modelId: 'claude-code::claude-sonnet-4-5'
     })
   })
 
@@ -4679,11 +5040,9 @@ describe('AgentSessionRuntimeService', () => {
         runtime: { kind: 'agent-session', sessionId: 'session-1', turnId: expect.any(String) }
       },
       abortController: expect.any(AbortController),
-      listeners: [
-        expect.objectContaining({ id: expect.stringContaining('persistence:agents-db:') }),
-        expect.objectContaining({ id: 'agent-runtime:session-1' }),
-        expect.objectContaining({ id: 'persistence:trace:agent-session:session-1' })
-      ]
+      listeners: [expect.objectContaining({ id: 'agent-runtime:session-1' })],
+      persistencePorts: [expect.objectContaining({ id: expect.stringContaining('persistence:agents-db:') })],
+      cleanupPorts: [expect.objectContaining({ id: 'trace-flush:agent-session:session-1' })]
     })
     const request = mocks.startRuntimeTurn.mock.calls[0][0].request
     expect(request.messageId).toBe(request.messages[1].id)
@@ -4788,14 +5147,13 @@ describe('AgentSessionRuntimeService', () => {
     expect(mocks.saveMessage).not.toHaveBeenCalled()
     expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
     // The prior turn kept this topic's stream alive for the continuation (willContinueTopic), skipping
-    // its terminal lifecycle — so the held stream must be terminalized/evicted, not merely error-broadcast
+    // its terminal lifecycle — so the continuation-gated stream must be terminalized/evicted, not merely error-broadcast
     // (a bare broadcast would leave its status cache stuck `streaming` and the stream re-attachable).
-    expect(mocks.terminateHeldTopicStream).toHaveBeenCalledWith(
+    expect(mocks.failTopicContinuation).toHaveBeenCalledWith(
       'agent-session:session-1',
       baseTurnInput.modelId,
       expect.anything()
     )
-    expect(mocks.broadcastTopicError).not.toHaveBeenCalled()
     expect(getEntry(service).pendingTurns).toEqual([])
   })
 
@@ -4815,8 +5173,7 @@ describe('AgentSessionRuntimeService', () => {
     mocks.saveMessage.mockClear()
     mocks.applicationGet.mockClear()
     mocks.startRuntimeTurn.mockClear()
-    mocks.terminateHeldTopicStream.mockClear()
-    mocks.broadcastTopicError.mockClear()
+    mocks.failTopicContinuation.mockClear()
 
     await (service as any).startNextTurn(entry)
 
@@ -4826,8 +5183,7 @@ describe('AgentSessionRuntimeService', () => {
     expect(mocks.saveMessage).not.toHaveBeenCalled()
     expect(mocks.applicationGet).not.toHaveBeenCalled()
     expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
-    expect(mocks.terminateHeldTopicStream).not.toHaveBeenCalled()
-    expect(mocks.broadcastTopicError).not.toHaveBeenCalled()
+    expect(mocks.failTopicContinuation).not.toHaveBeenCalled()
     void service.closeSession('session-1')
   })
 
@@ -4851,12 +5207,11 @@ describe('AgentSessionRuntimeService', () => {
 
     expect(entry.pendingTurns).toEqual([])
     expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
-    expect(mocks.terminateHeldTopicStream).toHaveBeenCalledWith(
+    expect(mocks.failTopicContinuation).toHaveBeenCalledWith(
       entry.topicId,
       entry.modelId,
       expect.objectContaining({ message: expect.stringContaining('db down') })
     )
-    expect(mocks.broadcastTopicError).not.toHaveBeenCalled()
     expect(service.isSessionBusy('session-1')).toBe(false)
   })
 
@@ -4883,12 +5238,11 @@ describe('AgentSessionRuntimeService', () => {
 
     expect(mocks.startRuntimeTurn).not.toHaveBeenCalled()
     expect(entry.runtimeState.execution.kind).toBe('idle')
-    expect(mocks.terminateHeldTopicStream).toHaveBeenCalledWith(
+    expect(mocks.failTopicContinuation).toHaveBeenCalledWith(
       entry.topicId,
       entry.modelId,
       expect.objectContaining({ message: expect.stringContaining('db down') })
     )
-    expect(mocks.broadcastTopicError).not.toHaveBeenCalled()
     expect(service.isSessionBusy('session-1')).toBe(false)
   })
 

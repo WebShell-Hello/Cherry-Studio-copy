@@ -19,8 +19,7 @@ const mocks = vi.hoisted(() => ({
   startRuntimeTurn: vi.fn(),
   suspendUnadmittedRuntimeTurn: vi.fn().mockResolvedValue(undefined),
   pauseRuntimeTurn: vi.fn(),
-  broadcastTopicError: vi.fn(),
-  terminateHeldTopicStream: vi.fn(),
+  failTopicContinuation: vi.fn(),
   cacheSetShared: vi.fn(),
   cacheDeleteShared: vi.fn(),
   getAgent: vi.fn(),
@@ -155,8 +154,8 @@ describe('AgentSessionRuntimeService pause / drainInFlight', () => {
           startRuntimeTurn: mocks.startRuntimeTurn,
           suspendUnadmittedRuntimeTurn: mocks.suspendUnadmittedRuntimeTurn,
           pauseRuntimeTurn: mocks.pauseRuntimeTurn,
-          broadcastTopicError: mocks.broadcastTopicError,
-          terminateHeldTopicStream: mocks.terminateHeldTopicStream
+          reconcileCrashRecovery: (_count: number, persist: () => void) => persist(),
+          failTopicContinuation: mocks.failTopicContinuation
         }
       }
       if (name === 'CacheService') {

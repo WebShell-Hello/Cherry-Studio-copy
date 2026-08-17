@@ -1,4 +1,9 @@
-import type { StreamChunkPayload } from '@shared/ai/transport'
+import type {
+  StreamAttachSnapshot,
+  StreamChunkPayload,
+  StreamProtocolEvent,
+  StreamProtocolReplayChunkEvent
+} from '@shared/ai/transport'
 import type { UniqueModelId } from '@shared/data/types/model'
 import type { SerializedError } from '@shared/types/error'
 import type { UIMessageChunk } from 'ai'
@@ -27,6 +32,7 @@ const STREAM_ERROR: SerializedError = { name: 'Error', message: 'boom', stack: n
 function createMockAiApi() {
   const listeners = {
     chunk: [] as Array<(d: StreamChunkPayload) => void>,
+    protocol: [] as Array<(d: StreamProtocolEvent) => void>,
     done: [] as Array<
       (d: {
         topicId: string
@@ -59,6 +65,10 @@ function createMockAiApi() {
       listeners.chunk.push(cb)
       return () => listeners.chunk.splice(listeners.chunk.indexOf(cb) >>> 0, 1)
     }),
+    onStreamEvent: vi.fn((cb) => {
+      listeners.protocol.push(cb)
+      return () => listeners.protocol.splice(listeners.protocol.indexOf(cb) >>> 0, 1)
+    }),
     onStreamDone: vi.fn((cb) => {
       listeners.done.push(cb)
       return () => listeners.done.splice(listeners.done.indexOf(cb) >>> 0, 1)
@@ -86,6 +96,8 @@ function createMockAiApi() {
     switch (event) {
       case 'ai.stream.chunk':
         return mockApi.onStreamChunk(cb)
+      case 'ai.stream.event':
+        return mockApi.onStreamEvent(cb)
       case 'ai.stream.done':
         return mockApi.onStreamDone(cb)
       case 'ai.stream.error':
@@ -107,13 +119,16 @@ function createMockAiApi() {
     ) => {
       for (const cb of [...listeners.chunk]) cb({ topicId, executionId, attemptId, anchorMessageId, chunk })
     },
+    emitProtocol: (event: StreamProtocolEvent) => {
+      for (const cb of [...listeners.protocol]) cb(event)
+    },
     emitDone: (
       topicId: string,
       executionId: UniqueModelId | undefined,
       status: 'success' | 'paused',
       isTopicDone?: boolean,
       anchorMessageId?: string,
-      attemptId = 1,
+      attemptId = executionId === undefined ? undefined : 1,
       topicAttemptWatermark?: number
     ) => {
       for (const cb of [...listeners.done]) {
@@ -187,13 +202,13 @@ describe('TopicStreamSubscription', () => {
   it('demuxes chunks to the correct branch by executionId; no cross-contamination', async () => {
     const sub = new TopicStreamSubscription(TOPIC)
     const sa = sub.register(A, undefined, 1)
-    const sb = sub.register(B, undefined, 1)
+    const sb = sub.register(B, undefined, 2)
     await tick()
 
     mock.emitChunk(TOPIC, A, textChunk('helloA'))
-    mock.emitChunk(TOPIC, B, textChunk('helloB'))
+    mock.emitChunk(TOPIC, B, textChunk('helloB'), undefined, 2)
     mock.emitDone(TOPIC, A, 'success')
-    mock.emitDone(TOPIC, B, 'success')
+    mock.emitDone(TOPIC, B, 'success', undefined, undefined, 2)
 
     const [ca, cb] = await Promise.all([readAll(sa), readAll(sb)])
     expect(ca).toEqual([textChunk('helloA')])
@@ -300,7 +315,7 @@ describe('TopicStreamSubscription', () => {
   it('one execution ending does NOT detach the topic or affect the other branch', async () => {
     const sub = new TopicStreamSubscription(TOPIC)
     const sa = sub.register(A, undefined, 1)
-    const sb = sub.register(B, undefined, 1)
+    const sb = sub.register(B, undefined, 2)
     await tick()
 
     mock.emitChunk(TOPIC, A, textChunk('a1'))
@@ -311,9 +326,9 @@ describe('TopicStreamSubscription', () => {
     expect(mock.mockApi.streamDetach).not.toHaveBeenCalled()
 
     // B keeps flowing after A is gone.
-    mock.emitChunk(TOPIC, B, textChunk('b1'))
-    mock.emitChunk(TOPIC, B, textChunk('b2'))
-    mock.emitDone(TOPIC, B, 'success', true)
+    mock.emitChunk(TOPIC, B, textChunk('b1'), undefined, 2)
+    mock.emitChunk(TOPIC, B, textChunk('b2'), undefined, 2)
+    mock.emitDone(TOPIC, B, 'success', true, undefined, 2)
     expect(await readAll(sb)).toEqual([textChunk('b1'), textChunk('b2')])
     expect(await readAll(sa)).toEqual([textChunk('a1')])
     sub.dispose()
@@ -322,14 +337,14 @@ describe('TopicStreamSubscription', () => {
   it('detaches the topic exactly once when the LAST execution unregisters', async () => {
     const sub = new TopicStreamSubscription(TOPIC)
     sub.register(A, undefined, 1)
-    sub.register(B, undefined, 1)
+    sub.register(B, undefined, 2)
     await tick()
 
     sub.unregister(A, undefined, 1)
     await tick()
     expect(mock.mockApi.streamDetach).not.toHaveBeenCalled()
 
-    sub.unregister(B, undefined, 1)
+    sub.unregister(B, undefined, 2)
     await tick()
     expect(mock.mockApi.streamDetach).toHaveBeenCalledTimes(1)
     expect(mock.mockApi.streamDetach).toHaveBeenCalledWith({ topicId: TOPIC })
@@ -381,16 +396,606 @@ describe('TopicStreamSubscription', () => {
       status: 'attached',
       bufferedChunks: [
         { topicId: TOPIC, executionId: A, attemptId: 1, chunk: textChunk('replayA') },
-        { topicId: TOPIC, executionId: B, attemptId: 1, chunk: textChunk('replayB') }
+        { topicId: TOPIC, executionId: B, attemptId: 2, chunk: textChunk('replayB') }
       ] satisfies StreamChunkPayload[]
     })
     const sub = new TopicStreamSubscription(TOPIC)
     const sa = sub.register(A, undefined, 1)
-    const sb = sub.register(B, undefined, 1)
+    const sb = sub.register(B, undefined, 2)
     await tick()
     mock.emitDone(TOPIC, undefined, 'success', true)
     expect(await readAll(sa)).toEqual([textChunk('replayA')])
     expect(await readAll(sb)).toEqual([textChunk('replayB')])
+    sub.dispose()
+  })
+
+  it('applies v2 replay before buffered live pushes and drops ranges covered by the cutoff', async () => {
+    let resolveAttach!: (res: {
+      status: 'attached'
+      bufferedChunks: StreamChunkPayload[]
+      snapshot: StreamAttachSnapshot
+    }) => void
+    mock.mockApi.streamAttach.mockImplementationOnce(
+      () =>
+        new Promise<{
+          status: 'attached'
+          bufferedChunks: StreamChunkPayload[]
+          snapshot: StreamAttachSnapshot
+        }>((resolve) => {
+          resolveAttach = resolve
+        })
+    )
+    const event = (chunkSeq: number, delta: string): StreamProtocolEvent => ({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 7,
+      executionId: A,
+      attemptId: 1,
+      chunkSeq,
+      throughChunkSeq: chunkSeq,
+      chunk: textChunk(delta)
+    })
+
+    const sub = new TopicStreamSubscription(TOPIC)
+    const stream = sub.register(A, undefined, 1)
+    await tick()
+    mock.emitProtocol(event(1, 'duplicate-push'))
+    mock.emitProtocol(event(2, 'live'))
+    resolveAttach({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            phase: 'running',
+            replayChunks: [event(1, 'replay') as Extract<StreamProtocolEvent, { type: 'chunk' }>],
+            throughChunkSeq: 1
+          }
+        ]
+      }
+    })
+    await tick()
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 7,
+      controlRevision: 3,
+      executionId: A,
+      attemptId: 1,
+      outcome: 'success'
+    })
+
+    expect(await readAll(stream)).toEqual([textChunk('replay'), textChunk('live')])
+    sub.dispose()
+  })
+
+  it('routes a synthetic replay start without consuming the following delta sequence', async () => {
+    const replay = (chunk: UIMessageChunk, synthetic = false): StreamProtocolReplayChunkEvent => ({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 7,
+      executionId: A,
+      attemptId: 1,
+      chunkSeq: 2,
+      throughChunkSeq: 2,
+      chunk,
+      ...(synthetic ? { synthetic: true } : {})
+    })
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 2,
+        topicOpen: false,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            phase: 'settled',
+            outcome: 'success',
+            replayChunks: [replay(textChunk('survived')), replay({ type: 'text-start', id: 't' }, true)],
+            throughChunkSeq: 2
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const stream = sub.register(A, undefined, 1)
+
+    await tick()
+
+    expect(await readAll(stream)).toEqual([{ type: 'text-start', id: 't' }, textChunk('survived')])
+    sub.dispose()
+  })
+
+  it('delivers every pending chunk in per-attempt order when two attempts interleave during attach', async () => {
+    // An inconsistent sort comparator makes Array.sort implementation-defined; V8's TimSort
+    // then shuffles a single attempt's chunks and the chunkSeq dedup silently drops them.
+    // 12 chunks per attempt is enough to leave insertion-sort territory and hit the bug.
+    let resolveAttach!: (res: {
+      status: 'attached'
+      bufferedChunks: StreamChunkPayload[]
+      snapshot: StreamAttachSnapshot
+    }) => void
+    mock.mockApi.streamAttach.mockImplementationOnce(
+      () =>
+        new Promise<{
+          status: 'attached'
+          bufferedChunks: StreamChunkPayload[]
+          snapshot: StreamAttachSnapshot
+        }>((resolve) => {
+          resolveAttach = resolve
+        })
+    )
+    const chunkEvent = (executionId: UniqueModelId, attemptId: number, chunkSeq: number): StreamProtocolEvent => ({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 7,
+      executionId,
+      attemptId,
+      chunkSeq,
+      throughChunkSeq: chunkSeq,
+      chunk: textChunk(`${attemptId}:${chunkSeq}`)
+    })
+
+    const sub = new TopicStreamSubscription(TOPIC)
+    const sa = sub.register(A, undefined, 1)
+    const sb = sub.register(B, undefined, 2)
+    await tick()
+    const perAttempt = 12
+    for (let seq = 1; seq <= perAttempt; seq++) {
+      mock.emitProtocol(chunkEvent(A, 1, seq))
+      mock.emitProtocol(chunkEvent(B, 2, seq))
+    }
+    resolveAttach({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          { executionId: A, attemptId: 1, phase: 'running', replayChunks: [], throughChunkSeq: 0 },
+          { executionId: B, attemptId: 2, phase: 'running', replayChunks: [], throughChunkSeq: 0 }
+        ]
+      }
+    })
+    await tick()
+    for (const [executionId, attemptId] of [
+      [A, 1],
+      [B, 2]
+    ] as const) {
+      mock.emitProtocol({
+        type: 'attempt-durably-settled',
+        topicId: TOPIC,
+        cycleId: 7,
+        controlRevision: attemptId + 1,
+        executionId,
+        attemptId,
+        outcome: 'success'
+      })
+    }
+
+    const expected = (attemptId: number) =>
+      Array.from({ length: perAttempt }, (_, i) => textChunk(`${attemptId}:${i + 1}`))
+    expect(await readAll(sa)).toEqual(expected(1))
+    expect(await readAll(sb)).toEqual(expected(2))
+    sub.dispose()
+  })
+
+  it('keeps a quiescent attach snapshot closed while replaying its final chunks', async () => {
+    const replayChunk: Extract<StreamProtocolEvent, { type: 'chunk' }> = {
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 7,
+      executionId: A,
+      attemptId: 1,
+      chunkSeq: 1,
+      throughChunkSeq: 1,
+      chunk: textChunk('final replay')
+    }
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 2,
+        topicOpen: false,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            phase: 'settled',
+            outcome: 'success',
+            replayChunks: [replayChunk],
+            throughChunkSeq: 1
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onQuiesced = vi.fn()
+    sub.onTopicQuiesced(onQuiesced)
+    const stream = sub.register(A, undefined, 1)
+    await tick()
+
+    expect(await readAll(stream)).toEqual([textChunk('final replay')])
+    expect(sub.isTopicOpen()).toBe(false)
+    expect(onQuiesced).toHaveBeenCalledWith({ cycleId: 7, throughAttemptId: 1 })
+    sub.dispose()
+  })
+
+  it('retires a stale-projection branch when attach lands in a newer cycle with zero replay', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 8,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [{ executionId: A, attemptId: 5, phase: 'running', replayChunks: [], throughChunkSeq: 0 }]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onRetired = vi.fn()
+    sub.onBranchesRetired(onRetired)
+    // Registered from a stale SharedCache projection of the previous cycle.
+    const stale = sub.register(A, 'assistant-old', 1)
+    await tick()
+
+    expect(onRetired).toHaveBeenCalledWith([{ executionId: A, attemptId: 1, anchorMessageId: 'assistant-old' }])
+    expect(sub.hasOpenBranch(A, 'assistant-old', 1)).toBe(false)
+    expect(await readAll(stale)).toEqual([])
+    sub.dispose()
+  })
+
+  it('retires old-cycle branches when a live event opens a newer cycle on a different slot', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            anchorMessageId: 'assistant-a',
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onRetired = vi.fn()
+    sub.onBranchesRetired(onRetired)
+    const old = sub.register(A, 'assistant-a', 1)
+    await tick()
+
+    // Cross-slot replacement: the next cycle streams a different model+anchor,
+    // so slot-level replacement never fires — only cycle reconciliation can
+    // retire the old branch.
+    mock.emitProtocol({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 8,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      chunkSeq: 1,
+      throughChunkSeq: 1,
+      chunk: textChunk('next-cycle')
+    })
+
+    expect(onRetired).toHaveBeenCalledWith([{ executionId: A, attemptId: 1, anchorMessageId: 'assistant-a' }])
+    expect(await readAll(old)).toEqual([])
+
+    const next = sub.register(B, 'assistant-b', 2)
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 8,
+      controlRevision: 1,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      outcome: 'success'
+    })
+    expect(await readAll(next)).toEqual([textChunk('next-cycle')])
+    sub.dispose()
+  })
+
+  it("delivers the next cycle's first chunk to a reader registered before that cycle opened", async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            anchorMessageId: 'assistant-a',
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    sub.register(A, 'assistant-a', 1)
+    await tick()
+
+    // The next cycle's open ACK registers attempt 2 before any cycle-8 event
+    // reaches this subscription — it must not be retired as a cycle-7 leftover.
+    const next = sub.register(B, 'assistant-b', 2)
+    mock.emitProtocol({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 8,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      chunkSeq: 1,
+      throughChunkSeq: 1,
+      chunk: textChunk('next-cycle')
+    })
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 8,
+      controlRevision: 1,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      outcome: 'success'
+    })
+
+    expect(await readAll(next)).toEqual([textChunk('next-cycle')])
+    sub.dispose()
+  })
+
+  it('still retires genuinely old-cycle branches when a pre-registered next-cycle reader survives', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            anchorMessageId: 'assistant-a',
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onRetired = vi.fn()
+    sub.onBranchesRetired(onRetired)
+    sub.register(A, 'assistant-a', 1)
+    await tick()
+
+    sub.register(B, 'assistant-b', 2)
+    mock.emitProtocol({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 8,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      chunkSeq: 1,
+      throughChunkSeq: 1,
+      chunk: textChunk('next-cycle')
+    })
+
+    // Only the branch classified to cycle 7 retires; attempt 2 keeps its reader.
+    const retiredAttempts = onRetired.mock.calls.flatMap(([branches]) => branches.map((branch) => branch.attemptId))
+    expect(retiredAttempts).toEqual([1])
+    expect(sub.hasOpenBranch(B, 'assistant-b', 2)).toBe(true)
+    sub.dispose()
+  })
+
+  it('ignores an attach snapshot from a cycle older than events already applied', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 8,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [{ executionId: A, attemptId: 5, phase: 'running', replayChunks: [], throughChunkSeq: 0 }]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const first = sub.register(A, undefined, 5)
+    await tick()
+
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 8,
+      controlRevision: 2,
+      executionId: A,
+      attemptId: 5,
+      outcome: 'success'
+    })
+    mock.emitProtocol({
+      type: 'topic-quiesced',
+      topicId: TOPIC,
+      cycleId: 8,
+      controlRevision: 3,
+      throughAttemptId: 5,
+      outcome: 'success'
+    })
+    expect(await readAll(first)).toEqual([])
+    sub.unregister(A, undefined, 5)
+    await tick() // deferred detach runs
+
+    // Reattach for the next turn races Main: the response snapshot is from a
+    // cycle the live events above already superseded and must change nothing.
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 9,
+        topicOpen: false,
+        attempts: [
+          { executionId: A, attemptId: 4, phase: 'settled', outcome: 'success', replayChunks: [], throughChunkSeq: 0 }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const next = sub.register(A, undefined, 6)
+    await tick()
+
+    mock.emitProtocol({
+      type: 'chunk',
+      topicId: TOPIC,
+      cycleId: 8,
+      executionId: A,
+      attemptId: 6,
+      chunkSeq: 1,
+      throughChunkSeq: 1,
+      chunk: textChunk('after-reattach')
+    })
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 8,
+      controlRevision: 4,
+      executionId: A,
+      attemptId: 6,
+      outcome: 'success'
+    })
+    expect(await readAll(next)).toEqual([textChunk('after-reattach')])
+    sub.dispose()
+  })
+
+  it('retires covered branches that never saw their own terminal when the topic quiesces', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            anchorMessageId: 'assistant-a',
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          },
+          {
+            executionId: B,
+            attemptId: 2,
+            anchorMessageId: 'assistant-b',
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onRetired = vi.fn()
+    sub.onBranchesRetired(onRetired)
+    const stale = sub.register(A, 'assistant-a', 1)
+    const settled = sub.register(B, 'assistant-b', 2)
+    await tick()
+
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 7,
+      controlRevision: 2,
+      executionId: B,
+      attemptId: 2,
+      anchorMessageId: 'assistant-b',
+      outcome: 'success'
+    })
+    // The barrier covers attempt 1 even though its own terminal never arrived.
+    mock.emitProtocol({
+      type: 'topic-quiesced',
+      topicId: TOPIC,
+      cycleId: 7,
+      controlRevision: 3,
+      throughAttemptId: 2,
+      outcome: 'success'
+    })
+
+    expect(onRetired).toHaveBeenCalledWith([{ executionId: A, attemptId: 1, anchorMessageId: 'assistant-a' }])
+    expect(await readAll(stale)).toEqual([])
+    expect(await readAll(settled)).toEqual([])
+    expect(sub.hasAnyOpenBranch()).toBe(false)
+    sub.dispose()
+  })
+
+  it('applies the topic barrier after the exact attempt terminal at the next control revision', async () => {
+    mock.mockApi.streamAttach.mockResolvedValueOnce({
+      status: 'attached',
+      bufferedChunks: [],
+      snapshot: {
+        cycleId: 7,
+        controlRevision: 1,
+        topicOpen: true,
+        attempts: [
+          {
+            executionId: A,
+            attemptId: 1,
+            phase: 'running',
+            replayChunks: [],
+            throughChunkSeq: 0
+          }
+        ]
+      } satisfies StreamAttachSnapshot
+    })
+    const sub = new TopicStreamSubscription(TOPIC)
+    const onQuiesced = vi.fn()
+    sub.onTopicQuiesced(onQuiesced)
+    const stream = sub.register(A, undefined, 1)
+    await tick()
+
+    mock.emitProtocol({
+      type: 'attempt-durably-settled',
+      topicId: TOPIC,
+      cycleId: 7,
+      controlRevision: 2,
+      executionId: A,
+      attemptId: 1,
+      outcome: 'success'
+    })
+    mock.emitProtocol({
+      type: 'topic-quiesced',
+      topicId: TOPIC,
+      cycleId: 7,
+      controlRevision: 3,
+      throughAttemptId: 1,
+      outcome: 'success'
+    })
+
+    expect(await readAll(stream)).toEqual([])
+    expect(onQuiesced).toHaveBeenCalledWith({ cycleId: 7, throughAttemptId: 1 })
     sub.dispose()
   })
 

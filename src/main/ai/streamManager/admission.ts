@@ -1,9 +1,11 @@
+import type { AttemptId } from '@shared/ai/attempt'
 import type { AiStreamAdmissionReason } from '@shared/ai/transport'
 import type { UniqueModelId } from '@shared/data/types/model'
 
 export type LiveExecutionChangeAdmission =
   | { mode: 'replace-live' }
   | { mode: 'append-live'; groupAnchorMessageId: string }
+  | { mode: 'inject' }
   | { mode: 'start-new' }
 
 export type LiveExecutionChangeIntent =
@@ -23,6 +25,25 @@ export type LiveExecutionChangeIntent =
       siblingsGroupId?: number
     }
   | { mode: 'start'; modelCount: number }
+
+export type StreamIntent =
+  | { kind: 'start'; modelCount: number }
+  | { kind: 'append-live'; change: Extract<LiveExecutionChangeIntent, { mode: 'append' }> }
+  | { kind: 'replace-live'; change: Extract<LiveExecutionChangeIntent, { mode: 'replace' }> }
+  | { kind: 'steer-inject' }
+  | { kind: 'steer-continuation' }
+  | { kind: 'continue-conversation'; anchorMessageId: string }
+  | { kind: 'runtime-turn' }
+  | { kind: 'prompt' }
+
+/** Result of a synchronously committed topic command. */
+export interface DispatchCommandReceipt {
+  readonly intent: StreamIntent
+  readonly admission: LiveExecutionChangeAdmission
+  readonly activeNodeDecision: { readonly move: 'advance' | 'keep' }
+  /** Attempts installed by a committed reservation, in model order. */
+  readonly reservedAttemptIds?: readonly AttemptId[]
+}
 
 export class AiStreamAdmissionError extends Error {
   constructor(readonly reason: AiStreamAdmissionReason) {

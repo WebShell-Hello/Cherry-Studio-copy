@@ -8,9 +8,12 @@
  */
 
 import type * as AiCore from '@cherrystudio/ai-core'
+import type { AttemptId } from '@shared/ai/attempt'
 import { createUniqueModelId, type UniqueModelId } from '@shared/data/types/model'
 import { estimateTokenCount } from 'tokenx'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { DispatchCommandReceipt, StreamIntent } from '../../admission'
 
 // vi.hoisted() ensures these vi.fn() instances are available when vi.mock factories run
 // (vi.mock calls are hoisted to the top of the file by Vitest's transform).
@@ -101,7 +104,28 @@ vi.mock('@application', async () => {
   const originalGet = base.application.get
   base.application.get = vi.fn((name: string) => {
     if (name === 'AiStreamManager') {
-      return { broadcastTopicError: vi.fn() }
+      return {
+        issueDispatchCommandReceipt: (_topicId: string, intent: StreamIntent) => ({
+          intent,
+          admission: { mode: 'start-new' },
+          activeNodeDecision: { move: 'advance' }
+        }),
+        reserveDispatchCommand: (
+          _topicId: string,
+          intent: StreamIntent,
+          modelCount: number,
+          commit: (receipt: DispatchCommandReceipt) => unknown
+        ) => {
+          const receipt: DispatchCommandReceipt = {
+            intent,
+            admission: { mode: 'start-new' as const },
+            activeNodeDecision: { move: 'advance' as const },
+            reservedAttemptIds: Array.from({ length: modelCount }, (_, index) => (index + 1) as AttemptId)
+          }
+          return { receipt, value: commit(receipt) }
+        },
+        failDispatchReservation: (_ticket: unknown, _topicId: string, _error: unknown, persist: () => void) => persist()
+      }
     }
     if (name === 'FileManager') {
       return { getPhysicalPath: (id: string) => `/blobs/${id}.txt` }
@@ -248,8 +272,12 @@ async function makeHistory(
   vi.mocked(resolveModels).mockReturnValueOnce(models.map((id) => ({ ...makeModel(id), ...modelPatch })))
   // Mock createUserMessageWithPlaceholders so prepareDispatch doesn't need a real DB.
   const { messageService } = await import('@main/data/services/MessageService')
+  const userMessage = fakeMsg('anchor', 'user', 'q') as any
+  const getPath = mockGetPathToNode.getMockImplementation()
+  const path = (getPath?.('anchor') ?? []) as Array<Record<string, unknown>>
+  mockGetPathToNode.mockReturnValueOnce([...path, userMessage])
   vi.mocked(messageService.createUserMessageWithPlaceholders).mockReturnValueOnce({
-    userMessage: fakeMsg('anchor', 'user', 'q') as any,
+    userMessage,
     placeholders: models.map((_, i) => fakeMsg(`ph${i}`, 'assistant', '') as any)
   })
 
@@ -320,7 +348,9 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
 
     expect(mockSummarizeModelMessages).not.toHaveBeenCalled()
     expect(mockSetCompactionSummary).not.toHaveBeenCalled()
-    expect(messages.map((m) => m.id)).toEqual(['u2', 'a2', 'u3'])
+    // The reserved current user row occupies the final slot; the last-3 window
+    // opens on a user row, extending back to u2.
+    expect(messages.map((m) => m.id)).toEqual(['u2', 'a2', 'u3', expect.any(String)])
   })
 
   it('1c. maxMessages=1 serves only the current user message (stateless assistant)', async () => {
@@ -334,7 +364,8 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
 
     const { messages } = await makeHistory('u2')
 
-    expect(messages.map((m) => m.id)).toEqual(['u2'])
+    // The current user message is reserved before history is resolved.
+    expect(messages.map((m) => m.role)).toEqual(['user'])
     expect(mockSummarizeModelMessages).not.toHaveBeenCalled()
   })
 
@@ -351,7 +382,7 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
 
     const { messages } = await makeHistory('u2')
 
-    expect(messages.map((m) => m.id)).toEqual(['u2'])
+    expect(messages.map((m) => m.role)).toEqual(['user'])
     expect(mockSummarizeModelMessages).not.toHaveBeenCalled()
   })
 
@@ -371,7 +402,7 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
 
     const { messages, prepared } = await makeHistory('u2')
 
-    expect(messages.map((m) => m.id)).toEqual(['u2'])
+    expect(messages.map((m) => m.role)).toEqual(['user'])
     expect(prepared.models[0].request.retainedContext?.fileAttachments).toEqual([])
   })
 
@@ -385,11 +416,12 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
       providerMetadata: { cherry: { fileEntryId: 'fe-1' } }
     })
     mockGetPathToNode.mockReturnValue([fakeMsg('u1', 'user', 'older'), fakeMsg('a1', 'assistant', 'ok'), attachedMsg])
-    maxMessagesOn(1)
+    // The reserved current user row occupies one window slot, so last-2 keeps the attachment row.
+    maxMessagesOn(2)
 
     const { messages, prepared } = await makeHistory('u2')
 
-    expect(messages.map((m) => m.id)).toEqual(['u2'])
+    expect(messages.map((m) => m.id)).toEqual(['u2', expect.any(String)])
     expect(prepared.models[0].request.retainedContext?.fileAttachments).toEqual([
       { fileEntryId: 'fe-1', handle: 'doc.txt', displayName: 'doc.txt' }
     ])
@@ -409,13 +441,13 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
     const boundary = fakeMsg('a1', 'assistant', 'old answer')
     boundary.compactionSummary = 'PRIOR_SUMMARY'
     mockGetPathToNode.mockReturnValue([foldedMsg, boundary, fakeMsg('u2', 'user', 'now what')])
-    maxMessagesOn(1)
+    maxMessagesOn(2)
 
     const { messages, prepared } = await makeHistory('u2')
 
     // Everything before the window is gone — no synthetic summary row, and the
     // folded message's attachment leaves the read_file allow-list with it.
-    expect(messages.map((m) => m.id)).toEqual(['u2'])
+    expect(messages.map((m) => m.id)).toEqual(['u2', expect.any(String)])
     expect(JSON.stringify(messages)).not.toContain('PRIOR_SUMMARY')
     expect(prepared.models[0].request.retainedContext?.fileAttachments).toEqual([])
   })
@@ -434,12 +466,12 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
     const boundary = fakeMsg('a1', 'assistant', 'old answer')
     boundary.compactionSummary = 'PRIOR_SUMMARY'
     mockGetPathToNode.mockReturnValue([foldedMsg, boundary, fakeMsg('u2', 'user', 'now what')])
-    // Last 2 = [a1, u2] opens on an assistant row, so the window extends back to u1.
-    maxMessagesOn(2)
+    // Last 3 = [a1, u2, tail] opens on an assistant row, so the window extends back to u1.
+    maxMessagesOn(3)
 
     const { messages, prepared } = await makeHistory('u2')
 
-    expect(messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2'])
+    expect(messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2', expect.any(String)])
     expect(JSON.stringify(messages)).not.toContain('PRIOR_SUMMARY')
     expect(prepared.models[0].request.retainedContext?.fileAttachments).toEqual([
       { fileEntryId: 'fe-folded', handle: 'folded.txt', displayName: 'folded.txt' }
@@ -613,8 +645,8 @@ describe('PersistentChatContextProvider — durable compaction integration', () 
 
     expect(mockSummarizeModelMessages).not.toHaveBeenCalled()
     expect(mockSetCompactionSummary).not.toHaveBeenCalled()
-    // Nothing folded — the whole path is still served.
-    expect(messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2'])
+    // Nothing folded — the whole path (plus the reserved current user row) is still served.
+    expect(messages.map((m) => m.id)).toEqual(['u1', 'a1', 'u2', expect.any(String)])
   })
 
   it('2g. budgets the summarize call by the compressor window, not the chat window', async () => {

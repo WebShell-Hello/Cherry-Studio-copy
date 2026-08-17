@@ -50,7 +50,7 @@ explicit `Ai_ToolApproval_Respond` IPC handled by
 
 `streamDispatchCoordinator` (`src/renderer/services/aiTransport/streamDispatchCoordinator.ts`)
 sits between the transport and the IPC call so the `Ai_Stream_Open` ack
-(`reservedMessages`, `activeExecutions`, and `preserveActiveNode`) is
+(`reservedMessages`, `activeExecutions`, and `activeNodeDecision`) is
 observable to callers that need to seed optimistic UI bubbles, rather than
 being thrown away by AI SDK's transport interface.
 
@@ -63,7 +63,8 @@ running stream.
 
 ## Per-execution demux
 
-The chunk stream from Main is keyed by `(topicId, executionId)`.
+The chunk stream from Main is keyed by immutable `attemptId`; `executionId`
+and `anchorMessageId` form the logical slot whose newest attempt is rendered.
 `TopicStreamSubscription`
 (`src/renderer/services/aiTransport/TopicStreamSubscription.ts`) owns the
 topic-level `streamAttach` / `streamDetach` with ref-counted lifecycle
@@ -73,6 +74,17 @@ the same topic. `useExecutionOverlay` consumes each branch through
 `readUIMessageStream` — the same accumulator Main runs in
 `pipeStreamLoop`, so the renderer overlay and the persisted message
 are structurally identical.
+
+An attach snapshot owns the topic-level `topicOpen` value. Replayed chunks
+rebuild attempt content but cannot reopen a quiescent snapshot; only a live
+chunk from a current cycle can move the subscription back to open. A closed
+snapshot therefore synthesizes the same quiescence handoff as a live
+`topic-quiesced` barrier after replay finishes.
+
+Legacy and v2 attach payloads are projections of one Main-side compact replay
+plan. If ring eviction removed a text/reasoning start, Main emits a synthetic
+start before the surviving delta. That repair event does not advance v2's
+source-sequence cursor; the delta sharing its sequence must still be applied.
 
 See [Execution Overlay](./execution-overlay.md) for the merge-function
 symmetry, seed rule, cancellation layering, and lifecycle.

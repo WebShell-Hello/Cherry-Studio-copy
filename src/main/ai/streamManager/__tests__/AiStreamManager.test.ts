@@ -11,20 +11,23 @@ import { AiStreamAdmissionError } from '../admission'
 import type {
   AiStreamManagerConfig,
   CherryUIMessage,
+  StreamChunkMetadata,
   StreamDoneResult,
   StreamErrorResult,
   StreamListener,
-  StreamPausedResult
+  StreamPausedResult,
+  StreamPersistencePort
 } from '../types'
 
 // ── Fake listener ───────────────────────────────────────────────────
 
 class FakeListener implements StreamListener {
   readonly id: string
-  readonly terminalPhase?: 'persistence'
   chunks: UIMessageChunk[] = []
   /** Second argument of each onChunk call, indexed by chunk position. */
   chunkSources: Array<string | undefined> = []
+  /** Fifth argument of each onChunk call, indexed by chunk position. */
+  chunkMetadata: Array<StreamChunkMetadata | undefined> = []
   doneResults: StreamDoneResult[] = []
   pausedResults: StreamPausedResult[] = []
   errorResults: StreamErrorResult[] = []
@@ -32,14 +35,20 @@ class FakeListener implements StreamListener {
   onDoneImpl?: (result: StreamDoneResult) => void | Promise<void>
   onPausedImpl?: (result: StreamPausedResult) => void | Promise<void>
 
-  constructor(id: string, terminalPhase?: 'persistence') {
+  constructor(id: string) {
     this.id = id
-    this.terminalPhase = terminalPhase
   }
 
-  onChunk(chunk: UIMessageChunk, sourceModelId?: string): void {
+  onChunk(
+    chunk: UIMessageChunk,
+    sourceModelId?: string,
+    _anchorMessageId?: string,
+    _attemptId?: number,
+    metadata?: StreamChunkMetadata
+  ): void {
     this.chunks.push(chunk)
     this.chunkSources.push(sourceModelId)
+    this.chunkMetadata.push(metadata)
   }
 
   onDone(result: StreamDoneResult): void | Promise<void> {
@@ -61,15 +70,55 @@ class FakeListener implements StreamListener {
   }
 }
 
+class FakePersistencePort implements StreamPersistencePort {
+  readonly id: string
+  doneResults: StreamDoneResult[] = []
+  pausedResults: StreamPausedResult[] = []
+  errorResults: StreamErrorResult[] = []
+  onDoneImpl?: (result: StreamDoneResult) => void | Promise<void>
+  onPausedImpl?: (result: StreamPausedResult) => void | Promise<void>
+  onErrorImpl?: (result: StreamErrorResult) => void | Promise<void>
+
+  constructor(id: string) {
+    this.id = id
+  }
+
+  onDone(result: StreamDoneResult): void | Promise<void> {
+    this.doneResults.push(result)
+    return this.onDoneImpl?.(result)
+  }
+
+  onPaused(result: StreamPausedResult): void | Promise<void> {
+    this.pausedResults.push(result)
+    return this.onPausedImpl?.(result)
+  }
+
+  onError(result: StreamErrorResult): void | Promise<void> {
+    this.errorResults.push(result)
+    return this.onErrorImpl?.(result)
+  }
+}
+
 // ── Mocks ───────────────────────────────────────────────────────────
 
-const mockAbortPendingTurn = vi.fn<(sessionId: string, reason: string) => boolean>(() => false)
+const mockAbortPendingTurn = vi.fn<
+  (
+    sessionId: string,
+    reason: string
+  ) => {
+    handled: boolean
+    terminalReady?: Promise<void>
+    terminalOutcome?: { outcome: 'aborted' } | { outcome: 'error'; error?: SerializedError }
+  }
+>(() => ({ handled: false }))
 const mockGetMessageById = vi.hoisted(() => vi.fn())
 
 vi.mock('@main/data/services/MessageService', () => ({
   messageService: {
     create: vi.fn().mockResolvedValue({ id: 'msg-001' }),
-    getById: mockGetMessageById
+    getById: mockGetMessageById,
+    findPendingAssistantMessageIds: vi.fn(() => []),
+    markMessagesError: vi.fn()
   }
 }))
 
@@ -127,7 +176,7 @@ const fakeCacheService = {
   })
 }
 const mockSaveSpans = vi.fn<(topicId: string) => Promise<void>>(async () => undefined)
-const mockWillContinueTopic = vi.fn<(topicId: string) => boolean>(() => false)
+const mockWillContinueTopic = vi.fn<(topicId: string, outcome?: 'done' | 'error') => boolean>(() => false)
 
 vi.mock('@application', async () => {
   const { mockApplicationFactory } = await import('@test-mocks/main/application')
@@ -212,6 +261,8 @@ function startSingle(
     modelId: `${string}::${string}`
     request: AiStreamRequest
     listeners: StreamListener[]
+    persistencePorts?: StreamPersistencePort[]
+    cleanupPorts?: InstanceType<typeof TraceFlushListener>[]
     siblingsGroupId?: number
     abortController?: AbortController
   }
@@ -220,6 +271,8 @@ function startSingle(
     topicId: opts.topicId,
     models: [{ modelId: opts.modelId, request: opts.request, abortController: opts.abortController }],
     listeners: opts.listeners,
+    persistencePorts: opts.persistencePorts,
+    cleanupPorts: opts.cleanupPorts,
     siblingsGroupId: opts.siblingsGroupId
   })
   const snapshot = manager.inspect(opts.topicId)
@@ -241,7 +294,7 @@ describe('AiStreamManager', () => {
     )
     mockSaveSpans.mockResolvedValue(undefined)
     mockWillContinueTopic.mockReturnValue(false)
-    mockAbortPendingTurn.mockReturnValue(false)
+    mockAbortPendingTurn.mockReturnValue({ handled: false })
     mockGetMessageById.mockReset()
     sharedCacheStore.clear()
   })
@@ -321,6 +374,86 @@ describe('AiStreamManager', () => {
       expect(mgr.hasLiveStreams()).toBe(true)
     })
 
+    it('opens a new aggregate cycle when reserving during the prior cycle grace period', async () => {
+      const topicId = 'cycle-boundary-topic'
+      const sender = { id: 71, isDestroyed: () => false, send: vi.fn() } as unknown as Electron.WebContents
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [new FakeListener('wc:first')]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      const previous = mgr.attach(sender, { topicId })
+      if (previous.status !== 'attached' || !previous.snapshot) throw new Error('missing previous cycle snapshot')
+
+      const reservation = mgr.reserveDispatchCommand(topicId, { kind: 'start', modelCount: 1 }, 1, () => undefined)
+      const started = mgr.send({
+        topicId,
+        models: [{ modelId: 'provider-a::model-a', request: req(topicId) }],
+        listeners: [new FakeListener('wc:second')],
+        receipt: reservation.receipt
+      })
+      const next = mgr.attach(sender, { topicId })
+      if (next.status !== 'attached' || !next.snapshot) throw new Error('missing next cycle snapshot')
+
+      expect(next.snapshot.cycleId).toBeGreaterThan(previous.snapshot.cycleId)
+      expect(started.activeExecutions[0].attemptId).toBe(reservation.receipt.reservedAttemptIds?.[0])
+    })
+
+    it('settles a reserved dispatch as paused when Stop lands before send', async () => {
+      const topicId = 'reserved-stop-topic'
+      const listener = new FakeListener('wc:reserved-stop')
+      const persistencePort = new FakePersistencePort('persistence:reserved-stop')
+      const reservation = mgr.reserveDispatchCommand(topicId, { kind: 'start', modelCount: 1 }, 1, () => undefined)
+
+      mgr.abort(topicId, 'user-requested')
+      const result = mgr.send({
+        topicId,
+        models: [
+          {
+            modelId: 'provider-a::model-a',
+            request: { ...req(topicId), messageId: 'assistant-reserved' }
+          }
+        ],
+        listeners: [listener],
+        persistencePorts: [persistencePort],
+        receipt: reservation.receipt
+      })
+
+      expect(result.mode).toBe('started')
+      expect(mockStreamText).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(0)
+      expect(persistencePort.pausedResults).toEqual([
+        expect.objectContaining({ anchorMessageId: 'assistant-reserved', isTopicDone: false, status: 'paused' })
+      ])
+      expect(listener.pausedResults).toEqual([
+        expect.objectContaining({ anchorMessageId: 'assistant-reserved', isTopicDone: true, status: 'paused' })
+      ])
+      expect(mgr.inspect(topicId)?.status).toBe('aborted')
+    })
+
+    it('releases a failed dispatch reservation after its durable error write recovers', async () => {
+      const topicId = 'reservation-recovery-topic'
+      const intent = { kind: 'start' as const, modelCount: 1 }
+      const { receipt } = mgr.reserveDispatchCommand(topicId, intent, 1, () => undefined)
+      let storageAvailable = false
+
+      mgr.failDispatchReservation(receipt, topicId, error('context preparation failed'), () => {
+        if (!storageAvailable) throw new Error('db unavailable')
+      })
+
+      expect(() => mgr.reserveDispatchCommand(topicId, intent, 1, () => undefined)).toThrow(
+        aiStreamAdmissionReasons.TOPIC_BUSY
+      )
+
+      storageAvailable = true
+      await mgr.retryBlockedPersistence()
+
+      expect(() => mgr.reserveDispatchCommand(topicId, intent, 1, () => undefined)).not.toThrow()
+    })
+
     it('throws on duplicate modelId within a single send call', () => {
       const request = req('a')
       expect(() =>
@@ -351,7 +484,7 @@ describe('AiStreamManager', () => {
       const turnAbortController = new AbortController()
       mockAbortPendingTurn.mockImplementationOnce((_sessionId, reason) => {
         turnAbortController.abort(reason)
-        return true
+        return { handled: true }
       })
       const listener = new FakeListener('l:agent')
 
@@ -365,7 +498,7 @@ describe('AiStreamManager', () => {
       })
 
       expect(mockAbortPendingTurn).toHaveBeenCalledWith('session-1', 'user-requested')
-      expect(snap.status).toBe('aborted')
+      expect(snap.status).toBe('pending')
 
       await vi.advanceTimersByTimeAsync(0)
       expect(listener.pausedResults).toHaveLength(1)
@@ -376,7 +509,7 @@ describe('AiStreamManager', () => {
       const newTurnAbortController = new AbortController()
       mockAbortPendingTurn.mockImplementationOnce((_sessionId, reason) => {
         oldTurnAbortController.abort(reason)
-        return true
+        return { handled: true }
       })
 
       mgr.abort('agent-session:session-1', 'user-requested')
@@ -413,41 +546,36 @@ describe('AiStreamManager', () => {
       expect(s2.executions).toHaveLength(1)
     })
 
-    it('ignores chunks and terminal callbacks from a replaced runtime execution', async () => {
+    it('rejects a runtime turn while the previous one is still live, leaving it untouched', async () => {
+      // The attempt machine denies live replacement at admission (the runtime only
+      // opens the next turn after the previous one settled or was held).
       vi.useRealTimers()
-      const replaced = controlledStream()
       const current = controlledStream()
-      mockStreamText.mockResolvedValueOnce(replaced.stream).mockResolvedValueOnce(current.stream)
+      mockStreamText.mockResolvedValueOnce(current.stream)
 
+      const liveListener = new FakeListener('agent-runtime:live')
       mgr.startRuntimeTurn({
         topicId: 'agent-session:s1',
         modelId: 'provider-a::model-a',
         request: req('agent-session:s1'),
-        listeners: [new FakeListener('agent-runtime:replaced')]
+        listeners: [liveListener]
       })
       await vi.waitFor(() => expect(mockStreamText).toHaveBeenCalledTimes(1))
 
-      const currentListener = new FakeListener('agent-runtime:current')
-      mgr.startRuntimeTurn({
-        topicId: 'agent-session:s1',
-        modelId: 'provider-a::model-a',
-        request: req('agent-session:s1'),
-        listeners: [currentListener]
-      })
-      await vi.waitFor(() => expect(mockStreamText).toHaveBeenCalledTimes(2))
-
-      replaced.enqueue(chunk('stale'))
-      replaced.close()
-      await new Promise((resolve) => setTimeout(resolve, 25))
-
-      expect(currentListener.chunks).toEqual([])
-      expect(currentListener.doneResults).toEqual([])
-      expect(currentListener.pausedResults).toEqual([])
-      expect(currentListener.errorResults).toEqual([])
+      expect(() =>
+        mgr.startRuntimeTurn({
+          topicId: 'agent-session:s1',
+          modelId: 'provider-a::model-a',
+          request: req('agent-session:s1'),
+          listeners: [new FakeListener('agent-runtime:next')]
+        })
+      ).toThrow(AiStreamAdmissionError)
+      expect(mockStreamText).toHaveBeenCalledTimes(1)
       expect(mgr.inspect('agent-session:s1')?.status).toBe('pending')
+      expect(mgr.inspect('agent-session:s1')?.listenerIds).not.toContain('agent-runtime:next')
 
       current.close()
-      await vi.waitFor(() => expect(currentListener.doneResults).toHaveLength(1))
+      await vi.waitFor(() => expect(liveListener.doneResults).toHaveLength(1))
     })
   })
 
@@ -550,9 +678,10 @@ describe('AiStreamManager', () => {
         listeners: [new FakeListener('l:a')]
       })
       await mgr.onExecutionDone(topicId, 'provider-a::model-a')
-      // Settled stream is terminal-in-grace (not live), so a follow-up takes the
-      // enqueue-only branch (models: []), not the live inject branch.
-      expect(mgr.inspect(topicId)?.status).not.toBe('streaming')
+      // The stream is HELD for the runtime continuation: nothing is executing, so a
+      // follow-up takes the enqueue-only branch (models: []), while the cross-window
+      // status deliberately stays 'streaming' to keep the topic reading busy.
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
 
       const result = mgr.send({ topicId, models: [], listeners: [new FakeListener('l:b')] })
 
@@ -633,16 +762,64 @@ describe('AiStreamManager', () => {
       })
     })
 
+    it('does not publish a topic terminal while a sibling is still persisting', async () => {
+      const topicId = 'overlapping-persistence-topic'
+      const slowModelId = 'provider-a::model-a'
+      const fastModelId = 'provider-b::model-b'
+      let releaseSlowPersistence!: () => void
+      const renderer = new FakeListener('wc:overlapping-persistence')
+      const persistence = new FakePersistencePort('persistence:sqlite:overlapping-persistence')
+      persistence.onDoneImpl = (result) => {
+        if (result.modelId !== slowModelId) return
+        return new Promise<void>((resolve) => {
+          releaseSlowPersistence = resolve
+        })
+      }
+      const started = mgr.send({
+        topicId,
+        models: [
+          { modelId: slowModelId, request: req(topicId) },
+          { modelId: fastModelId, request: req(topicId) }
+        ],
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+
+      const slowTerminal = mgr.onExecutionDone(topicId, slowModelId)
+      await Promise.resolve()
+      await mgr.onExecutionDone(topicId, fastModelId)
+
+      expect(renderer.doneResults).toEqual([
+        expect.objectContaining({
+          modelId: fastModelId,
+          attemptId: started.activeExecutions[1].attemptId,
+          isTopicDone: false
+        })
+      ])
+      expect(renderer.doneResults[0]).not.toHaveProperty('topicAttemptWatermark')
+
+      releaseSlowPersistence()
+      await slowTerminal
+
+      expect(renderer.doneResults[1]).toEqual(
+        expect.objectContaining({
+          modelId: slowModelId,
+          attemptId: started.activeExecutions[0].attemptId,
+          isTopicDone: true,
+          topicAttemptWatermark: started.activeExecutions[1].attemptId
+        })
+      )
+    })
+
     it('keeps a live sibling open when another execution terminal persistence fails', async () => {
       const topicId = 'persistence-failure-topic'
       const failedModelId = 'provider-a::model-a'
       const liveModelId = 'provider-b::model-b'
       const renderer = new FakeListener('wc:persistence-failure')
-      const persistence = new FakeListener('persistence:sqlite:persistence-failure', 'persistence')
+      const persistence = new FakePersistencePort('persistence:sqlite:persistence-failure')
       persistence.onDoneImpl = (result) => {
         if (result.modelId !== failedModelId) return
-        mgr.broadcastTopicError(topicId, failedModelId, error('write failed'))
-        throw new TerminalPersistenceError('write failed')
+        throw new TerminalPersistenceError(error('write failed'), true)
       }
       const started = mgr.send({
         topicId,
@@ -650,7 +827,8 @@ describe('AiStreamManager', () => {
           { modelId: failedModelId, request: req(topicId) },
           { modelId: liveModelId, request: req(topicId) }
         ],
-        listeners: [renderer, persistence]
+        listeners: [renderer],
+        persistencePorts: [persistence]
       })
 
       await mgr.onExecutionDone(topicId, failedModelId)
@@ -760,10 +938,26 @@ describe('AiStreamManager', () => {
       })
 
       await expect(
-        mgr.awaitExecutionRetry(topicId, 'provider-a::model-a', 'historical-assistant', 'user-1')
+        mgr.awaitDispatchCommandReceipt(topicId, {
+          kind: 'replace-live',
+          change: {
+            mode: 'replace',
+            modelId: 'provider-a::model-a',
+            anchorMessageId: 'historical-assistant',
+            parentAnchorId: 'user-1'
+          }
+        })
       ).rejects.toMatchObject({ reason: aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP })
       await expect(
-        mgr.awaitExecutionRetry(topicId, 'provider-b::model-b', 'different-anchor', 'user-1')
+        mgr.awaitDispatchCommandReceipt(topicId, {
+          kind: 'replace-live',
+          change: {
+            mode: 'replace',
+            modelId: 'provider-b::model-b',
+            anchorMessageId: 'different-anchor',
+            parentAnchorId: 'user-1'
+          }
+        })
       ).rejects.toMatchObject({ reason: aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP })
       expect(() =>
         mgr.send({
@@ -837,14 +1031,40 @@ describe('AiStreamManager', () => {
       })
 
       await expect(
-        mgr.awaitExecutionRetry(topicId, 'provider-b::model-b', 'assistant-b', 'user-1', 7)
-      ).resolves.toEqual({ mode: 'append-live', groupAnchorMessageId: 'assistant-a' })
-      await expect(mgr.awaitExecutionRetry(topicId, 'provider-b::model-b', 'assistant-a', 'user-1', 7)).rejects.toThrow(
-        aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP
-      )
-      await expect(mgr.awaitExecutionRetry(topicId, 'provider-b::model-b', 'assistant-b', 'user-1')).rejects.toThrow(
-        aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP
-      )
+        mgr.awaitDispatchCommandReceipt(topicId, {
+          kind: 'replace-live',
+          change: {
+            mode: 'replace',
+            modelId: 'provider-b::model-b',
+            anchorMessageId: 'assistant-b',
+            parentAnchorId: 'user-1',
+            siblingsGroupId: 7
+          }
+        })
+      ).resolves.toMatchObject({ admission: { mode: 'append-live', groupAnchorMessageId: 'assistant-a' } })
+      await expect(
+        mgr.awaitDispatchCommandReceipt(topicId, {
+          kind: 'replace-live',
+          change: {
+            mode: 'replace',
+            modelId: 'provider-b::model-b',
+            anchorMessageId: 'assistant-a',
+            parentAnchorId: 'user-1',
+            siblingsGroupId: 7
+          }
+        })
+      ).rejects.toThrow(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
+      await expect(
+        mgr.awaitDispatchCommandReceipt(topicId, {
+          kind: 'replace-live',
+          change: {
+            mode: 'replace',
+            modelId: 'provider-b::model-b',
+            anchorMessageId: 'assistant-b',
+            parentAnchorId: 'user-1'
+          }
+        })
+      ).rejects.toThrow(aiStreamAdmissionReasons.TARGET_NOT_IN_LIVE_GROUP)
     })
 
     it('appends a new model execution after the existing live group without replacing its members', () => {
@@ -1063,6 +1283,74 @@ describe('AiStreamManager', () => {
       ])
     })
 
+    it('honors a committed append reservation when the previous attempt settles during preparation', async () => {
+      const topicId = 'reserved-append-topic'
+      mockGetMessageById.mockImplementation((id) => ({
+        id,
+        role: 'assistant',
+        topicId,
+        parentId: 'user-1',
+        siblingsGroupId: 7
+      }))
+      mgr.send({
+        topicId,
+        models: [
+          {
+            modelId: 'provider-a::model-a',
+            request: { ...req(topicId), messageId: 'assistant-a' }
+          }
+        ],
+        listeners: [new FakeListener('l:reserved-append')],
+        siblingsGroupId: 7
+      })
+
+      const intent = {
+        kind: 'append-live' as const,
+        change: {
+          mode: 'append' as const,
+          modelId: 'provider-b::model-b' as const,
+          targetMessageId: 'assistant-a',
+          parentAnchorId: 'user-1',
+          siblingsGroupId: 7
+        }
+      }
+      const { receipt } = mgr.reserveDispatchCommand(topicId, intent, 1, () => undefined)
+      expect(receipt).toMatchObject({
+        admission: { mode: 'append-live', groupAnchorMessageId: 'assistant-a' },
+        activeNodeDecision: { move: 'keep' }
+      })
+
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+
+      expect(
+        mgr.send({
+          topicId,
+          models: [
+            {
+              modelId: 'provider-b::model-b',
+              request: { ...req(topicId), messageId: 'assistant-b' }
+            }
+          ],
+          listeners: [new FakeListener('l:reserved-append-next')],
+          siblingsGroupId: 7,
+          liveExecutionChange: {
+            mode: 'append',
+            groupAnchorMessageId: 'assistant-a',
+            parentAnchorId: 'user-1',
+            siblingsGroupId: 7
+          },
+          receipt
+        })
+      ).toMatchObject({
+        mode: 'started',
+        activeExecutions: [expect.objectContaining({ executionId: 'provider-b::model-b' })]
+      })
+      expect(mgr.inspect(topicId)?.executions).toEqual([
+        expect.objectContaining({ modelId: 'provider-a::model-a', status: 'done' }),
+        expect.objectContaining({ modelId: 'provider-b::model-b', status: 'streaming' })
+      ])
+    })
+
     it('starts a fresh stream instead of appending to a terminal grace-period group', async () => {
       const topicId = 'settled-append-topic'
       mgr.send({
@@ -1190,6 +1478,24 @@ describe('AiStreamManager', () => {
       expect(late.chunks).toEqual([chunk('ab')])
     })
 
+    it('replays buffered chunks with protocol metadata so v2 subscribers receive them', () => {
+      // WebContentsListener only emits the v2 `ai.stream.event` when metadata is present;
+      // a replay without it would be invisible to a renderer on the v2 protocol.
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [new FakeListener('early:a')]
+      })
+      mgr.onChunk('a', 'provider-a::model-a', chunk('a'))
+      mgr.onChunk('a', 'provider-a::model-a', chunk('b'))
+
+      const late = new FakeListener('late:a')
+      mgr.addListener('a', late)
+
+      expect(late.chunkMetadata).toEqual([{ cycleId: expect.any(Number), chunkSeq: 1, throughChunkSeq: 2 }])
+    })
+
     it('does not deliver to a non-streaming topic', async () => {
       const l = new FakeListener('l:a')
       startSingle(mgr, { topicId: 'a', modelId: 'provider-a::model-a', request: req('a'), listeners: [l] })
@@ -1218,7 +1524,7 @@ describe('AiStreamManager', () => {
 
       const snap = abortMgr.inspect('a')!
       expect(snap.listenerIds).toEqual([])
-      expect(snap.status).toBe('aborted')
+      expect(snap.status).toBe('streaming')
       expect(snap.executions[0].abortSignal.aborted).toBe(true)
     })
   })
@@ -1273,7 +1579,7 @@ describe('AiStreamManager', () => {
 
     it('waits for terminal persistence before notifying renderer listeners', async () => {
       let releasePersistence!: () => void
-      const persistence = new FakeListener('persistence:a', 'persistence')
+      const persistence = new FakePersistencePort('persistence:a')
       persistence.onDoneImpl = () =>
         new Promise<void>((resolve) => {
           releasePersistence = resolve
@@ -1284,7 +1590,8 @@ describe('AiStreamManager', () => {
         topicId: 'a',
         modelId: 'provider-a::model-a',
         request: req('a'),
-        listeners: [renderer, persistence]
+        listeners: [renderer],
+        persistencePorts: [persistence]
       })
       const terminal = mgr.onExecutionDone('a', 'provider-a::model-a')
 
@@ -1298,9 +1605,9 @@ describe('AiStreamManager', () => {
     })
 
     it('suppresses the original terminal notification after persistence surfaced an error', async () => {
-      const persistence = new FakeListener('persistence:a', 'persistence')
+      const persistence = new FakePersistencePort('persistence:a')
       persistence.onDoneImpl = () => {
-        throw new TerminalPersistenceError('write failed')
+        throw new TerminalPersistenceError(error('write failed'), true)
       }
       const renderer = new FakeListener('wc:a')
 
@@ -1308,7 +1615,8 @@ describe('AiStreamManager', () => {
         topicId: 'a',
         modelId: 'provider-a::model-a',
         request: req('a'),
-        listeners: [renderer, persistence]
+        listeners: [renderer],
+        persistencePorts: [persistence]
       })
       await mgr.onExecutionDone('a', 'provider-a::model-a')
 
@@ -1316,12 +1624,265 @@ describe('AiStreamManager', () => {
       expect(renderer.doneResults).toHaveLength(0)
     })
 
+    it('keeps the topic open until blocked terminal persistence recovers with the original outcome', async () => {
+      const sender = { id: 72, isDestroyed: () => false, send: vi.fn() } as unknown as Electron.WebContents
+      const persistence = new FakePersistencePort('persistence:a')
+      let remainingFailures = 1
+      persistence.onDoneImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      const renderer = new FakeListener('wc:a')
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [renderer],
+        persistencePorts: [persistence],
+        cleanupPorts: [new TraceFlushListener('a')]
+      })
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+
+      expect(renderer.doneResults).toEqual([])
+      expect(renderer.errorResults).toEqual([])
+      expect(mockSaveSpans).not.toHaveBeenCalled()
+      // The block preserves the clean outcome — the attach snapshot advertises success, not error.
+      expect(mgr.attach(sender, { topicId: 'a' })).toMatchObject({
+        status: 'attached',
+        snapshot: {
+          topicOpen: true,
+          attempts: [expect.objectContaining({ phase: 'persistence-blocked', outcome: 'success' })]
+        }
+      })
+      expect(() => mgr.reserveDispatchCommand('a', { kind: 'start', modelCount: 1 }, 1, () => undefined)).toThrow(
+        aiStreamAdmissionReasons.TOPIC_BUSY
+      )
+      expect(() =>
+        mgr.send({
+          topicId: 'a',
+          models: [{ modelId: 'provider-a::model-a', request: req('a') }],
+          listeners: [renderer]
+        })
+      ).toThrow(aiStreamAdmissionReasons.TOPIC_BUSY)
+
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      // Recovery replays the ORIGINAL success write — a transient outage never demotes
+      // a completed reply to error.
+      expect(persistence.doneResults).toHaveLength(2)
+      expect(persistence.errorResults).toEqual([])
+      expect(renderer.doneResults).toEqual([expect.objectContaining({ isTopicDone: true })])
+      expect(renderer.errorResults).toEqual([])
+      expect(mockSaveSpans).toHaveBeenCalledWith('a')
+      expect(mgr.attach(sender, { topicId: 'a' })).toMatchObject({
+        status: 'attached',
+        snapshot: {
+          topicOpen: false,
+          attempts: [expect.objectContaining({ phase: 'settled', outcome: 'success' })]
+        }
+      })
+    })
+
+    it('recovers a blocked paused terminal as paused, not error', async () => {
+      const persistence = new FakePersistencePort('persistence:a')
+      let remainingFailures = 1
+      persistence.onPausedImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      const renderer = new FakeListener('wc:a')
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+      mgr.abort('a', 'user-stop')
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(renderer.pausedResults).toEqual([])
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(persistence.pausedResults).toHaveLength(2)
+      expect(persistence.errorResults).toEqual([])
+      expect(renderer.pausedResults).toEqual([expect.objectContaining({ isTopicDone: true })])
+      expect(renderer.errorResults).toEqual([])
+    })
+
+    it('recovers a blocked error terminal with the model error, not the persistence error', async () => {
+      const persistence = new FakePersistencePort('persistence:a')
+      let remainingFailures = 1
+      persistence.onErrorImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      const renderer = new FakeListener('wc:a')
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+      await mgr.onExecutionError('a', 'provider-a::model-a', error('model boom'))
+
+      expect(renderer.errorResults).toEqual([])
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(persistence.errorResults).toHaveLength(2)
+      expect(renderer.errorResults).toEqual([
+        expect.objectContaining({
+          error: expect.objectContaining({ message: 'model boom' }),
+          isTopicDone: true
+        })
+      ])
+    })
+
+    it('a steer queued during a blocked clean terminal chains after recovery', async () => {
+      const dispatchSpy = vi.spyOn(mgr, 'dispatch').mockResolvedValue({ mode: 'started' } as any)
+      const persistence = new FakePersistencePort('persistence:a')
+      let remainingFailures = 1
+      persistence.onDoneImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [new FakeListener('wc:a')],
+        persistencePorts: [persistence]
+      })
+      mgr.enqueuePendingSteer('a', 'u1')
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+
+      // Blocked: the steer stays queued instead of being dropped as an error casualty.
+      expect(dispatchSpy).not.toHaveBeenCalled()
+      expect(mgr.hasPendingSteer('a')).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(5_000)
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ trigger: 'steer-continuation', topicId: 'a', userMessageId: 'u1' })
+      )
+      expect(mgr.hasPendingSteer('a')).toBe(false)
+    })
+
+    it('keeps an agent-session continuation alive after blocked persistence recovers', async () => {
+      const topicId = 'agent-session:session-1'
+      const persistence = new FakePersistencePort('persistence:agent')
+      const renderer = new FakeListener(`wc:${topicId}`)
+      let remainingFailures = 1
+      persistence.onDoneImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      mockWillContinueTopic.mockReturnValue(true)
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+
+      expect(renderer.doneResults).toEqual([])
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(mockWillContinueTopic).toHaveBeenCalledWith(topicId)
+      expect(renderer.doneResults).toEqual([expect.objectContaining({ isTopicDone: false })])
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
+    })
+
+    it('Stop while persistence stays blocked abandons the write and frees the topic', async () => {
+      const sender = { id: 73, isDestroyed: () => false, send: vi.fn() } as unknown as Electron.WebContents
+      const persistence = new FakePersistencePort('persistence:a')
+      persistence.onDoneImpl = () => {
+        throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      const renderer = new FakeListener('wc:a')
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+      expect(() => mgr.reserveDispatchCommand('a', { kind: 'start', modelCount: 1 }, 1, () => undefined)).toThrow(
+        aiStreamAdmissionReasons.TOPIC_BUSY
+      )
+
+      mgr.abort('a', 'user-stop')
+      await vi.advanceTimersByTimeAsync(0)
+
+      // One immediate retry (still failing), then the explicit abandon publishes the
+      // persistence error as the terminal — same state boot reconcile would converge to.
+      expect(persistence.doneResults).toHaveLength(2)
+      expect(renderer.errorResults).toEqual([
+        expect.objectContaining({
+          error: expect.objectContaining({ message: 'db unavailable' }),
+          isTopicDone: true
+        })
+      ])
+      expect(mgr.attach(sender, { topicId: 'a' })).toMatchObject({
+        status: 'attached',
+        snapshot: {
+          topicOpen: false,
+          attempts: [expect.objectContaining({ phase: 'settled', outcome: 'error' })]
+        }
+      })
+      expect(() => mgr.reserveDispatchCommand('a', { kind: 'start', modelCount: 1 }, 2, () => undefined)).not.toThrow()
+
+      // The recovery entry is gone — the interval never resurrects the abandoned write.
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(persistence.doneResults).toHaveLength(2)
+    })
+
+    it('Stop while blocked lands the original outcome when storage already recovered', async () => {
+      const persistence = new FakePersistencePort('persistence:a')
+      let remainingFailures = 1
+      persistence.onDoneImpl = () => {
+        if (remainingFailures-- > 0) throw new TerminalPersistenceError(error('db unavailable'), false)
+      }
+      const renderer = new FakeListener('wc:a')
+
+      await mgr._doInit()
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [renderer],
+        persistencePorts: [persistence]
+      })
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+
+      mgr.abort('a', 'user-stop')
+      await vi.advanceTimersByTimeAsync(0)
+
+      // The immediate pre-abandon retry succeeds — Stop rescues the reply as success.
+      expect(renderer.doneResults).toEqual([expect.objectContaining({ isTopicDone: true })])
+      expect(renderer.errorResults).toEqual([])
+    })
+
     it('flushes trace spans for completed chat topics', async () => {
       startSingle(mgr, {
         topicId: 'a',
         modelId: 'provider-a::model-a',
         request: req('a'),
-        listeners: [new FakeListener('l:a'), new TraceFlushListener('a')]
+        listeners: [new FakeListener('l:a')],
+        cleanupPorts: [new TraceFlushListener('a')]
       })
 
       await mgr.onExecutionDone('a', 'provider-a::model-a')
@@ -1334,7 +1895,8 @@ describe('AiStreamManager', () => {
         topicId: 'agent-session:session-1',
         modelId: 'provider-a::model-a',
         request: req('agent-session:session-1'),
-        listeners: [new FakeListener('l:a'), new TraceFlushListener('agent-session:session-1')]
+        listeners: [new FakeListener('l:a')],
+        cleanupPorts: [new TraceFlushListener('agent-session:session-1')]
       })
 
       await mgr.onExecutionDone('agent-session:session-1', 'provider-a::model-a')
@@ -1366,13 +1928,14 @@ describe('AiStreamManager', () => {
       const feed = controlledStream()
       mockStreamText.mockResolvedValueOnce(feed.stream)
       const renderer = new FakeListener(`wc:1:${topicId}`)
-      const persistence = new FakeListener(`persistence:agents-db:${topicId}:model`)
+      const persistence = new FakePersistencePort(`persistence:agents-db:${topicId}:model`)
       const runtime = new FakeListener(`agent-runtime:session-1`)
       startSingle(mgr, {
         topicId,
         modelId: 'provider-a::model-a',
         request: req(topicId),
-        listeners: [renderer, persistence, runtime]
+        listeners: [renderer, runtime],
+        persistencePorts: [persistence]
       })
       await vi.waitFor(() => expect(mockStreamText).toHaveBeenCalled())
 
@@ -1393,7 +1956,8 @@ describe('AiStreamManager', () => {
         topicId: 'a',
         modelId: 'provider-a::model-a',
         request: req('a'),
-        listeners: [listener, new TraceFlushListener('a')]
+        listeners: [listener],
+        cleanupPorts: [new TraceFlushListener('a')]
       })
 
       await expect(mgr.onExecutionDone('a', 'provider-a::model-a')).resolves.toBeUndefined()
@@ -1441,7 +2005,7 @@ describe('AiStreamManager', () => {
   // ── abort ───────────────────────────────────────────────────────
 
   describe('abort', () => {
-    it('sets status and triggers AbortController signal', () => {
+    it('keeps the topic live while abort persistence is pending and triggers the AbortController', () => {
       startSingle(mgr, {
         topicId: 'a',
         modelId: 'provider-a::model-a',
@@ -1452,7 +2016,7 @@ describe('AiStreamManager', () => {
       mgr.abort('a', 'user-stop')
 
       const snap = mgr.inspect('a')!
-      expect(snap.status).toBe('aborted')
+      expect(snap.status).toBe('pending')
       expect(snap.executions[0].abortSignal.aborted).toBe(true)
     })
 
@@ -1561,28 +2125,38 @@ describe('AiStreamManager', () => {
       const response = mgr.attach(sender as unknown as Electron.WebContents, { topicId: 'a' })
       const attemptId = mgr.inspect('a')?.executions[0].attemptId
 
-      expect(response).toEqual({
-        status: 'attached',
-        bufferedChunks: [
-          {
-            topicId: 'a',
-            executionId: 'provider-a::model-a',
-            attemptId,
-            chunk: { type: 'text-start', id: 'p1' }
-          },
-          {
-            topicId: 'a',
-            executionId: 'provider-a::model-a',
-            attemptId,
-            chunk: { type: 'text-delta', id: 'p1', delta: 'hello' }
-          },
-          {
-            topicId: 'a',
-            executionId: 'provider-a::model-a',
-            attemptId,
-            chunk: { type: 'text-end', id: 'p1' }
-          }
-        ]
+      expect(response.status).toBe('attached')
+      if (response.status !== 'attached') throw new Error(`Expected attached, got ${response.status}`)
+      // Coalesced deltas keep their chunkSeq range (2..3) so the v2 dedup can fence replays.
+      expect(response.bufferedChunks).toMatchObject([
+        {
+          topicId: 'a',
+          executionId: 'provider-a::model-a',
+          attemptId,
+          chunkSeq: 1,
+          throughChunkSeq: 1,
+          chunk: { type: 'text-start', id: 'p1' }
+        },
+        {
+          topicId: 'a',
+          executionId: 'provider-a::model-a',
+          attemptId,
+          chunkSeq: 2,
+          throughChunkSeq: 3,
+          chunk: { type: 'text-delta', id: 'p1', delta: 'hello' }
+        },
+        {
+          topicId: 'a',
+          executionId: 'provider-a::model-a',
+          attemptId,
+          chunkSeq: 4,
+          throughChunkSeq: 4,
+          chunk: { type: 'text-end', id: 'p1' }
+        }
+      ])
+      expect(response.snapshot).toMatchObject({
+        topicOpen: true,
+        attempts: [expect.objectContaining({ attemptId, phase: 'running' })]
       })
     })
 
@@ -1666,6 +2240,19 @@ describe('AiStreamManager', () => {
         'text-start',
         'text-delta'
       ])
+      expect(response.snapshot?.attempts[0].replayChunks.map(({ chunk }) => chunk.type)).toEqual([
+        'text-start',
+        'text-delta',
+        'text-start',
+        'text-delta',
+        'text-start',
+        'text-delta'
+      ])
+      expect(
+        response.snapshot?.attempts[0].replayChunks
+          .filter(({ chunk }) => chunk.type === 'text-start')
+          .every((event) => event.synthetic === true)
+      ).toBe(true)
     })
 
     it('replays a post-eviction buffer that the real readUIMessageStream accepts', async () => {
@@ -2008,6 +2595,30 @@ describe('AiStreamManager', () => {
       expect(mgr.hasPendingSteer('a')).toBe(false)
     })
 
+    it('drains a steer that lands during the terminal persistence window', async () => {
+      // The topic status stays live until durable persistence completes, so a busy submit landing
+      // inside that await queues without launching — and the pre-await chaining candidate missed it.
+      const dispatchSpy = vi.spyOn(mgr, 'dispatch').mockResolvedValue({ mode: 'started' } as any)
+      const persistence = new FakePersistencePort('persistence:chat:a')
+      persistence.onDoneImpl = () => {
+        mgr.enqueuePendingSteer('a', 'u1')
+      }
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [new FakeListener('wc:1')],
+        persistencePorts: [persistence]
+      })
+
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+
+      await flush()
+      expect(dispatchSpy).toHaveBeenCalledTimes(1)
+      expect(dispatchSpy).toHaveBeenCalledWith(expect.anything(), steerReq('a', 'u1'))
+      expect(mgr.hasPendingSteer('a')).toBe(false)
+    })
+
     it('a finished turn with a queued steer chains a continuation instead of finishing (no idle flicker)', async () => {
       const dispatchSpy = vi.spyOn(mgr, 'dispatch').mockResolvedValue({ mode: 'started' } as any)
       const listener = new FakeListener('l:a')
@@ -2135,6 +2746,68 @@ describe('AiStreamManager', () => {
       expect(mgr.hasPendingSteer('a')).toBe(true) // still queued, waiting for the approval to resolve
     })
 
+    it('reuses the parked aggregate and its reserved attempt for an approval continuation', async () => {
+      const topicId = 'approval-continuation-topic'
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: { ...req(topicId), messageId: 'assistant-1' },
+        listeners: [new FakeListener('wc:approval')]
+      })
+      mgr.onChunk(topicId, 'provider-a::model-a', {
+        type: 'tool-approval-request',
+        toolCallId: 'tool-1',
+        approvalId: 'approval-1'
+      } as UIMessageChunk)
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+
+      const reservation = mgr.reserveDispatchCommand(
+        topicId,
+        { kind: 'continue-conversation', anchorMessageId: 'assistant-1' },
+        1,
+        () => undefined
+      )
+      const continued = mgr.send({
+        topicId,
+        models: [
+          {
+            modelId: 'provider-a::model-a',
+            request: { ...req(topicId), messageId: 'assistant-1' }
+          }
+        ],
+        listeners: [new FakeListener('wc:approval')],
+        receipt: reservation.receipt
+      })
+
+      expect(continued.activeExecutions[0].attemptId).toBe(reservation.receipt.reservedAttemptIds?.[0])
+      expect(mgr.inspect(topicId)?.status).toBe('pending')
+    })
+
+    it('rejects an ordinary start before it writes rows while approval is parked', async () => {
+      const topicId = 'approval-start-topic'
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: { ...req(topicId), messageId: 'assistant-1' },
+        listeners: [new FakeListener('wc:approval')]
+      })
+      mgr.onChunk(topicId, 'provider-a::model-a', {
+        type: 'tool-approval-request',
+        toolCallId: 'tool-1',
+        approvalId: 'approval-1'
+      } as UIMessageChunk)
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      const writeRows = vi.fn()
+
+      expect(() => mgr.reserveDispatchCommand(topicId, { kind: 'start', modelCount: 1 }, 1, writeRows)).toThrow(
+        aiStreamAdmissionReasons.TOPIC_BUSY
+      )
+
+      expect(writeRows).not.toHaveBeenCalled()
+      expect(mockStreamText).toHaveBeenCalledOnce()
+      expect(mgr.inspect(topicId)?.status).toBe('awaiting-approval')
+    })
+
     it('answers a steer that lands in the chaining window instead of dropping it (variant A)', async () => {
       // A first steer is queued and the turn chains (status flips to 'done'); a SECOND steer lands in
       // that chaining window. The old shadow flag wasn't recorded on the chaining settle, so the late
@@ -2220,6 +2893,30 @@ describe('AiStreamManager', () => {
       // Queue cleared, not stranded; no live stream left behind.
       expect(mgr.hasPendingSteer('a')).toBe(false)
       expect(mgr.hasLiveStream('a')).toBe(false)
+      await vi.runAllTimersAsync()
+      expect(mgr.inspect('a')).toBeUndefined()
+    })
+
+    it('publishes a topic barrier when aborting the gap before a continuation opens', async () => {
+      let releaseDispatch!: (value: { mode: 'started' }) => void
+      vi.spyOn(mgr, 'dispatch').mockImplementation(
+        () => new Promise((resolve) => (releaseDispatch = resolve as (value: { mode: 'started' }) => void))
+      )
+      const listener = new FakeListener('wc:continuation-gap')
+      startSingle(mgr, { topicId: 'a', modelId: 'provider-a::model-a', request: req('a'), listeners: [listener] })
+      mgr.enqueuePendingSteer('a', 'u1')
+      await mgr.onExecutionDone('a', 'provider-a::model-a')
+      await flush()
+
+      expect(listener.doneResults).toEqual([expect.objectContaining({ isTopicDone: false })])
+
+      mgr.abort('a', 'user-requested')
+
+      expect(listener.pausedResults).toEqual([
+        expect.objectContaining({ status: 'paused', isTopicDone: true, topicAttemptWatermark: expect.any(Number) })
+      ])
+      releaseDispatch({ mode: 'started' })
+      await flush()
     })
 
     // The single line that prevents the prior turn's PersistenceListener from being carried into the
@@ -2229,13 +2926,15 @@ describe('AiStreamManager', () => {
       const addSpy = vi.spyOn(mgr, 'addListener')
       const wc1 = new FakeListener('wc:1:a')
       const wc2 = new FakeListener('wc:2:a')
-      const persist = new FakeListener('persistence:sqlite:a:provider-a::model-a')
-      const trace = new FakeListener('trace:a')
+      const persist = new FakePersistencePort('persistence:sqlite:a:provider-a::model-a')
+      const trace = new TraceFlushListener('a')
       startSingle(mgr, {
         topicId: 'a',
         modelId: 'provider-a::model-a',
         request: req('a'),
-        listeners: [wc1, persist, trace, wc2]
+        listeners: [wc1, wc2],
+        persistencePorts: [persist],
+        cleanupPorts: [trace]
       })
       mgr.enqueuePendingSteer('a', 'u1')
       await mgr.onExecutionDone('a', 'provider-a::model-a')
@@ -2256,8 +2955,14 @@ describe('AiStreamManager', () => {
     it('falls back to the null listener when the finished turn had no renderer windows', async () => {
       const dispatchSpy = vi.spyOn(mgr, 'dispatch').mockResolvedValue({ mode: 'started' } as any)
       // Only a persistence listener (e.g. every window closed mid-turn) — nothing to carry.
-      const persist = new FakeListener('persistence:sqlite:a:provider-a::model-a')
-      startSingle(mgr, { topicId: 'a', modelId: 'provider-a::model-a', request: req('a'), listeners: [persist] })
+      const persist = new FakePersistencePort('persistence:sqlite:a:provider-a::model-a')
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [],
+        persistencePorts: [persist]
+      })
       mgr.enqueuePendingSteer('a', 'u1')
       await mgr.onExecutionDone('a', 'provider-a::model-a')
       await flush()
@@ -2365,6 +3070,113 @@ describe('AiStreamManager', () => {
       expect((sharedCacheStore.get(`topic.stream.statuses.${topicId}`) as any)?.status).not.toBe('done')
     })
 
+    it('Stop delegates to the agent runtime while the topic is parked on a continuation', async () => {
+      mockWillContinueTopic.mockReturnValue(true)
+      const topicId = 'agent-session:session-1'
+      const listener = new FakeListener(`l:${topicId}`)
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [listener]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      mockAbortPendingTurn.mockClear()
+      let releaseTerminal!: () => void
+      const terminalReady = new Promise<void>((resolve) => {
+        releaseTerminal = resolve
+      })
+      mockAbortPendingTurn.mockReturnValueOnce({ handled: true, terminalReady })
+
+      mgr.abort(topicId, 'user-requested')
+
+      expect(mockAbortPendingTurn).toHaveBeenCalledWith('session-1', 'user-requested')
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
+      expect(listener.pausedResults).toHaveLength(0)
+
+      releaseTerminal()
+      await terminalReady
+      await flush()
+      expect(mgr.inspect(topicId)?.status).toBe('aborted')
+      expect(listener.pausedResults).toEqual([expect.objectContaining({ isTopicDone: true })])
+    })
+
+    it('preserves a runtime-owned error when Stop releases its terminal barrier', async () => {
+      mockWillContinueTopic.mockReturnValue(true)
+      const topicId = 'agent-session:session-1-error-recovery'
+      const listener = new FakeListener(`l:${topicId}`)
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [listener]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      const terminalReady = Promise.resolve()
+      mockAbortPendingTurn.mockReturnValueOnce({
+        handled: true,
+        terminalReady,
+        terminalOutcome: { outcome: 'error', error: error('handoff failed') }
+      })
+
+      mgr.abort(topicId, 'user-requested')
+      await terminalReady
+      await flushUntil(() => mgr.inspect(topicId)?.status === 'error')
+
+      expect(listener.pausedResults).toEqual([])
+      expect(listener.errorResults).toEqual([
+        expect.objectContaining({
+          isTopicDone: true,
+          error: expect.objectContaining({ message: 'handoff failed' })
+        })
+      ])
+    })
+
+    it('does not apply a delayed continuation failure to a newer topic cycle', async () => {
+      mockWillContinueTopic.mockReturnValue(true)
+      const topicId = 'agent-session:session-1-stale-recovery'
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [new FakeListener(`l:old:${topicId}`)]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      let releaseOldRecovery!: () => void
+      const oldRecovery = new Promise<void>((resolve) => {
+        releaseOldRecovery = resolve
+      })
+      mgr.failTopicContinuationWhenReady(topicId, 'provider-a::model-a', error('old handoff failed'), oldRecovery)
+      const terminalReady = Promise.resolve()
+      mockAbortPendingTurn.mockReturnValueOnce({
+        handled: true,
+        terminalReady,
+        terminalOutcome: { outcome: 'error', error: error('old handoff failed') }
+      })
+      mgr.abort(topicId, 'user-requested')
+      await terminalReady
+      await flush()
+      expect(mgr.inspect(topicId)?.status).toBe('error')
+
+      const nextListener = new FakeListener(`l:new:${topicId}`)
+      const reservation = mgr.reserveDispatchCommand(topicId, { kind: 'start', modelCount: 1 }, 1, () => undefined)
+      mgr.send({
+        topicId,
+        models: [{ modelId: 'provider-a::model-a', request: req(topicId) }],
+        listeners: [nextListener],
+        receipt: reservation.receipt
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
+
+      releaseOldRecovery()
+      await oldRecovery
+      await flush()
+
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
+      expect(nextListener.errorResults).toEqual([])
+    })
+
     it('tears down an agent-session stream when the runtime will not continue', async () => {
       mockWillContinueTopic.mockReturnValue(false)
       const topicId = 'agent-session:s2'
@@ -2377,11 +3189,24 @@ describe('AiStreamManager', () => {
       expect(mgr.hasLiveStream(topicId)).toBe(false)
     })
 
+    it('keeps an agent-session error open when the runtime has independent queued work', async () => {
+      mockWillContinueTopic.mockReturnValue(true)
+      const topicId = 'agent-session:s2-error'
+      const listener = new FakeListener(`l:${topicId}`)
+      startSingle(mgr, { topicId, modelId: 'provider-a::model-a', request: req(topicId), listeners: [listener] })
+
+      await mgr.onExecutionError(topicId, 'provider-a::model-a', error('model failed'))
+
+      expect(mockWillContinueTopic).toHaveBeenCalledWith(topicId, 'error')
+      expect(listener.errorResults).toEqual([expect.objectContaining({ isTopicDone: false })])
+      expect(mgr.inspect(topicId)?.status).toBe('streaming')
+    })
+
     // The runtime's queued continuation could not launch (e.g. its drain re-check found the agent model
     // deleted) after this stream was kept alive by the chaining path above. A bare error broadcast would
-    // leave the held stream in `activeStreams` with its status cache un-settled and still attachable —
-    // `terminateHeldTopicStream` must error the subscribers, settle the status cache, and evict it.
-    it('terminateHeldTopicStream settles and evicts a held agent-session stream whose continuation failed', async () => {
+    // leave the continuation-gated stream in `activeStreams` with its status cache un-settled and still attachable —
+    // `failTopicContinuation` must error the subscribers, settle the status cache, and evict it.
+    it('failTopicContinuation settles and evicts an agent-session stream whose continuation failed', async () => {
       mockWillContinueTopic.mockReturnValue(true)
       const topicId = 'agent-session:s3'
       const listener = new FakeListener(`l:${topicId}`)
@@ -2393,14 +3218,49 @@ describe('AiStreamManager', () => {
       expect(mgr.inspect(topicId)).toBeDefined()
       expect((sharedCacheStore.get(`topic.stream.statuses.${topicId}`) as any)?.status).not.toBe('error')
 
-      mgr.terminateHeldTopicStream(topicId, 'provider-a::model-a', error('no model configured'))
+      mgr.failTopicContinuation(topicId, 'provider-a::model-a', error('no model configured'))
+      await flush()
 
       // Subscribers learn the topic errored, the cross-window status cache settles to 'error'…
       expect(listener.errorResults).toHaveLength(1)
       expect(listener.errorResults[0].isTopicDone).toBe(true)
       expect((sharedCacheStore.get(`topic.stream.statuses.${topicId}`) as any)?.status).toBe('error')
 
-      // …and the terminal lifecycle's cleanup evicts the held stream so it's no longer attachable.
+      // …and the terminal lifecycle's cleanup evicts the failed continuation stream so it is no longer attachable.
+      await vi.runAllTimersAsync()
+      expect(mgr.inspect(topicId)).toBeUndefined()
+    })
+
+    // The continuation-failure terminal bypasses the ordinary attempt-terminal path; its listener
+    // notifications must still run through the awaited funnel so an asynchronously rejecting
+    // listener is isolated instead of surfacing as an unhandled rejection in Main.
+    it('isolates an asynchronously rejecting listener on the continuation-failure bypass path', async () => {
+      mockWillContinueTopic.mockReturnValue(true)
+      const topicId = 'agent-session:s4-rejecting-listener'
+      const rejecting: StreamListener = {
+        id: `l:rejecting:${topicId}`,
+        onChunk: () => {},
+        onDone: () => Promise.resolve(),
+        onPaused: () => Promise.reject(new Error('async listener failure')),
+        onError: () => Promise.reject(new Error('async listener failure')),
+        isAlive: () => true
+      }
+      const healthy = new FakeListener(`l:healthy:${topicId}`)
+      startSingle(mgr, {
+        topicId,
+        modelId: 'provider-a::model-a',
+        request: req(topicId),
+        listeners: [rejecting, healthy]
+      })
+      await mgr.onExecutionDone(topicId, 'provider-a::model-a')
+
+      mgr.failTopicContinuation(topicId, 'provider-a::model-a', error('no model configured'))
+      await flush()
+
+      // The rejection is isolated: the next listener still hears the terminal, the status
+      // cache settles, and the terminal lifecycle evicts the stream.
+      expect(healthy.errorResults).toEqual([expect.objectContaining({ isTopicDone: true })])
+      expect((sharedCacheStore.get(`topic.stream.statuses.${topicId}`) as any)?.status).toBe('error')
       await vi.runAllTimersAsync()
       expect(mgr.inspect(topicId)).toBeUndefined()
     })
@@ -2409,7 +3269,7 @@ describe('AiStreamManager', () => {
   // ── idle timeout terminal classification ────────────────────────
   // The idle-chunk timer (withIdleTimeout) aborts `exec.abortController`
   // directly, never going through `mgr.abort`, so on the clean stream exit
-  // `exec.status` is still 'streaming'. The loop must promote it to 'aborted'
+  // the attempt is still running. The loop must promote it to aborted
   // and settle as `paused` — NOT a success `done`. Locks the recently-fixed
   // mis-classification bug.
 
@@ -2844,17 +3704,18 @@ describe('AiStreamManager', () => {
       mgr.onChunk('t', 'p::m', chunk('ho'))
       expect(statusSequence('t')).toEqual(['pending', 'streaming'])
 
+      // Terminal is two-phase: the finalizing rebroadcast repeats 'streaming'
+      // (attempt leaves activeExecutions, topic stays live until persistence).
       await mgr.onExecutionDone('t', 'p::m')
-      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'done'])
-      expect(new Set(statusWritesFor('t').map((entry) => entry?.turnId)).size).toBe(1)
-      expect(statusWritesFor('t')[0]?.turnId).toMatch(/^\d+:\d+$/)
+      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'streaming', 'done'])
+      expect(statusWritesFor('t').every((entry) => !entry || !('turnId' in entry))).toBe(true)
 
       // Grace-period cleanup does not write again — the `done` value
       // lingers in SharedCache so renderers can observe the terminal
       // transition; per-window "already animated" is tracked off-schema
       // via `topic.stream.last_seen_completion.*`.
       vi.advanceTimersByTime(31_000)
-      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'done'])
+      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'streaming', 'done'])
     })
 
     it('sets lastCompletedAt only on done; carries forward through subsequent live; bumps on next done', async () => {
@@ -2932,7 +3793,8 @@ describe('AiStreamManager', () => {
       mgr.abort('t', 'user-stop')
       await vi.runAllTimersAsync()
 
-      expect(statusSequence('t')).toEqual(['pending', 'aborted'])
+      // Finalizing remains non-terminal until the partial reply is durably persisted.
+      expect(statusSequence('t')).toEqual(['pending', 'pending', 'aborted'])
     })
 
     it('records error when an execution errors before any chunk', async () => {
@@ -2944,9 +3806,9 @@ describe('AiStreamManager', () => {
       })
       await mgr.onExecutionError('t', 'p::m', error('boom'))
 
-      // pending → error directly; we never fabricate a `streaming` transition
-      // when no chunks ever flowed.
-      expect(statusSequence('t')).toEqual(['pending', 'error'])
+      // pending → error with a finalizing 'pending' rebroadcast in between; we
+      // never fabricate a `streaming` transition when no chunks ever flowed.
+      expect(statusSequence('t')).toEqual(['pending', 'pending', 'error'])
     })
 
     it('records awaiting-approval when an execution completes paused on a tool-approval-request', async () => {
@@ -2961,11 +3823,12 @@ describe('AiStreamManager', () => {
       mgr.onChunk('t', 'p::m', { type: 'tool-approval-request' } as UIMessageChunk)
       expect(statusSequence('t')).toEqual(['pending', 'streaming'])
 
-      // MCP needsApproval ends the stream cleanly via `done`; resolveTerminalStatus
+      // MCP needsApproval ends the stream cleanly via `done`; topic reduction
       // overrides the would-be `done` to `awaiting-approval` because the execution
-      // is still paused on the approval request.
+      // is still paused on the approval request. The extra 'streaming' is the
+      // finalizing rebroadcast before persistence settles.
       await mgr.onExecutionDone('t', 'p::m')
-      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'awaiting-approval'])
+      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'streaming', 'awaiting-approval'])
       expect(mgr.inspect('t')!.status).toBe('awaiting-approval')
     })
 
@@ -2984,11 +3847,11 @@ describe('AiStreamManager', () => {
       // The tool output for the same call clears that toolCallId from the pending set.
       mgr.onChunk('t', 'p::m', { type: 'tool-output-available' } as UIMessageChunk)
 
-      // resolveTerminalStatus no longer finds a paused exec, so the terminal status is `done`,
-      // NOT stuck on `awaiting-approval`. The extra 'streaming' write is the approval-resolution
-      // rebroadcast that drops the awaiting-approval anchor for cross-window consumers.
+      // Topic reduction no longer finds a paused exec, so the terminal status is `done`,
+      // NOT stuck on `awaiting-approval`. The extra 'streaming' writes are the approval-resolution
+      // rebroadcast that drops the awaiting-approval anchor and the finalizing rebroadcast.
       await mgr.onExecutionDone('t', 'p::m')
-      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'streaming', 'done'])
+      expect(statusSequence('t')).toEqual(['pending', 'streaming', 'streaming', 'streaming', 'done'])
       expect(mgr.inspect('t')!.status).toBe('done')
       expect(mgr.inspect('t')!.status).not.toBe('awaiting-approval')
     })
@@ -3036,7 +3899,11 @@ describe('AiStreamManager', () => {
       startSingle(mgr, { topicId: 't', modelId: 'p::m', request: req('t'), listeners: [listener] })
 
       const exec = startAwaitingApproval('t', 'p::m')
-      exec.status = 'aborted'
+      exec.attempt.state = {
+        phase: 'finalizing',
+        firstChunkAt: null,
+        outcome: { kind: 'aborted', reason: 'test' }
+      }
       await mgr.onExecutionPaused('t', 'p::m')
 
       expect(mgr.inspect('t')!.status).toBe('aborted')
@@ -3074,7 +3941,11 @@ describe('AiStreamManager', () => {
       const exec = startAwaitingApproval('t', 'p::m')
       expect(anchorsOf('t')).toHaveLength(1)
 
-      exec.status = 'aborted'
+      exec.attempt.state = {
+        phase: 'finalizing',
+        firstChunkAt: null,
+        outcome: { kind: 'aborted', reason: 'test' }
+      }
       await mgr.onExecutionPaused('t', 'p::m')
 
       expect(mgr.inspect('t')!.status).toBe('streaming')
@@ -3124,12 +3995,13 @@ describe('AiStreamManager', () => {
       expect(statusSequence('t')).toEqual(['pending'])
 
       await mgr.onExecutionError('t', 'p::a', error('early'))
-      // No spurious transition — topic still pending because B is live.
-      expect(statusSequence('t')).toEqual(['pending'])
+      // No spurious 'streaming' — the finalizing rebroadcast repeats 'pending'
+      // because B is live and chunkless.
+      expect(statusSequence('t')).toEqual(['pending', 'pending'])
       expect(mgr.inspect('t')!.status).toBe('pending')
 
       mgr.onChunk('t', 'p::b', chunk('x'))
-      expect(statusSequence('t')).toEqual(['pending', 'streaming'])
+      expect(statusSequence('t')).toEqual(['pending', 'pending', 'streaming'])
     })
 
     it('carries activeExecutions (with anchor message ids) in every status delta', async () => {
@@ -3151,14 +4023,15 @@ describe('AiStreamManager', () => {
       // On send all executions are launched → both listed as active.
       expect(deltas()).toEqual([{ status: 'pending', executionIds: ['p::a', 'p::b'] }])
 
-      // Per-execution terminals that don't take the topic terminal do NOT
-      // re-write (topic still live; `onChunk` is the only path from
-      // `pending` → `streaming` that writes).
+      // A per-execution terminal that doesn't take the topic terminal still
+      // rebroadcasts the surviving active set (finalizing phase), dropping the
+      // errored execution immediately.
       await mgr.onExecutionError('t', 'p::a', error('boom'))
-      expect(deltas()).toHaveLength(1)
+      expect(deltas().at(-1)).toEqual({ status: 'pending', executionIds: ['p::b'] })
+      expect(deltas()).toHaveLength(2)
 
       // First chunk flips topic → 'streaming'. `collectActiveExecutions`
-      // filters by `exec.status === 'streaming'`, so p::a (now 'error') is
+      // filters by running attempt phase, so p::a (now errored) is
       // dropped from the list.
       mgr.onChunk('t', 'p::b', chunk('x'))
       expect(deltas().at(-1)).toEqual({ status: 'streaming', executionIds: ['p::b'] })
@@ -3169,9 +4042,9 @@ describe('AiStreamManager', () => {
       await mgr.onExecutionDone('t', 'p::b')
       expect(deltas().at(-1)).toEqual({ status: 'error', executionIds: [] })
 
-      // Grace-period cleanup is silent.
+      // Grace-period cleanup is silent (finalizing + terminal writes only).
       vi.advanceTimersByTime(31_000)
-      expect(deltas().length).toBe(deltasBeforeCleanup + 1)
+      expect(deltas().length).toBe(deltasBeforeCleanup + 2)
     })
   })
 })

@@ -58,9 +58,12 @@ reference for that Main-side design.
 │  AiStreamManager                                             │
 │  ┌────────────────────────────────────────────────────────┐  │
 │  │ activeStreams: Map<topicId, ActiveStream>              │  │
+│  │   aggregate: TopicStreamAggregate (cycle + attempts)   │  │
+│  │   persistencePorts: Map<portId, StreamPersistencePort> │  │
 │  │   listeners:  Map<listenerId, StreamListener>          │  │
+│  │   cleanupPorts: Map<portId, StreamCleanupPort>         │  │
 │  │   executions: Map<modelId, StreamExecution>            │  │
-│  │     ├─ abortController / status                        │  │
+│  │     ├─ abortController / attempt state                 │  │
 │  │     └─ buffer (ring) + droppedChunks                   │  │
 │  │   lifecycle: StreamLifecycle  (chat or prompt)         │  │
 │  └────────────────────────────────────────────────────────┘  │
@@ -68,15 +71,18 @@ reference for that Main-side design.
 │  AiService.streamText(request) → ReadableStream<UIMessageChunk> │
 │         ↓ pipeStreamLoop (tees: broadcast + readUIMessageStream) │
 │                                                              │
-│  terminal → dispatchToListeners (awaited phase order):       │
-│    1. PersistenceListener → PersistenceBackend.persistAssistant
+│  terminal → three awaited port funnels, in order:            │
+│    1. dispatchToPersistencePorts → PersistenceListener       │
+│       → PersistenceBackend.persistAssistant                  │
 │       • MessageServiceBackend  (SQLite tree)                 │
 │       • TemporaryChatBackend   (in-memory)                   │
 │       • AgentSessionMessageBackend (agent-session DB)        │
 │       • TranslationBackend     (translate row)               │
-│    2. WebContentsListener → wc.send(Ai_StreamDone/Error)     │
-│       other notification listeners (channel / SSE)          │
-│    3. TraceFlushListener → TraceStorageService.saveSpans    │
+│    2. dispatchToListeners (after durable settlement)         │
+│       → WebContentsListener → wc.send(Ai_StreamDone/Error)   │
+│       → other notification listeners (channel / SSE)         │
+│    3. dispatchCleanupPorts (only once the topic is quiescent)│
+│       → TraceFlushListener → TraceStorageService.saveSpans   │
 │    Persistence failure → emit correction error and suppress  │
 │      the original notification phase; cleanup still runs     │
 └──────────────────────────────────────────────────────────────┘
@@ -101,8 +107,8 @@ volume × audience width**.
 | Consumer | Events | Subscription |
 |---|---|---|
 | `WebContentsListener` | chunk + terminal | explicit `attach` → `ActiveStream.listeners` |
-| `PersistenceListener` | terminal | built by the provider and added in `send()` |
-| `TraceFlushListener` | terminal | built by chat / agent-session turn owners and added in `send()` |
+| `PersistenceListener` | terminal (durable write, gates settlement) | built by the provider / agent runtime, passed in `send()`'s `persistencePorts` → `ActiveStream.persistencePorts` |
+| `TraceFlushListener` | topic quiescence | built by chat / agent-session turn owners, passed in `send()`'s `cleanupPorts` → `ActiveStream.cleanupPorts` |
 | `ChannelAdapterListener` / `SseListener` | chunk + terminal | caller injects into `send()`'s `listeners` |
 | UI indirect consumers (sidebar indicators, …) | topic status | `useSharedCache('topic.stream.statuses.${topicId}')` |
 
@@ -147,14 +153,16 @@ Choose by **consumer / producer fanout**:
   `done`) compared against `topic.stream.last_seen_completion.${topicId}`
   (cross-window shared cache, written when the user acknowledges).
   Memory tier — both reset on app restart.
-- **`PersistenceListener` placement.** Terminal-only consumer — doesn't
-  need chunk bandwidth → not added via `attach`; the provider includes
-  it in the `listeners` array passed to `send()`.
-- **`TraceFlushListener` placement.** Terminal-only consumer that flushes
-  `TraceStorageService.saveSpans(topicId)` after a chat / agent turn completes.
-  It belongs with the turn owner (`PersistentChatContextProvider` or
-  `AgentSessionRuntimeService`), not inside `AiStreamManager` and not in
-  trace viewer UI.
+- **`PersistenceListener` placement.** Durable-write port, not a
+  notification listener — it doesn't need chunk bandwidth and it gates
+  settlement, so it is not added via `attach`; the provider includes it
+  in the `persistencePorts` array passed to `send()`.
+- **`TraceFlushListener` placement.** Cleanup port that flushes
+  `TraceStorageService.saveSpans(topicId)` once the whole topic is
+  quiescent; the turn owner (`PersistentChatContextProvider` or
+  `AgentSessionRuntimeService`) includes it in the `cleanupPorts` array
+  passed to `send()` — it lives with the turn owner, not inside
+  `AiStreamManager` and not in trace viewer UI.
 
 ## File layout
 
@@ -233,29 +241,42 @@ row the execution writes to. This is part of the stream branch identity:
 `anchorMessageId` distinguishes same-model chained turns such as steer
 continuations.
 
-### Built-in implementations
+### Terminal ports and liveness policy
 
-| Listener | Role | id | isAlive |
-|---|---|---|---|
-| **WebContentsListener** | chunks → renderer window | `wc:${wc.id}:${topicId}` | `!wc.isDestroyed()` |
-| **PersistenceListener** | terminal write via strategy | `persistence:${backendKind}:${topicId}:${modelId ?? 'default'}` | always `true` |
-| **TraceFlushListener** | terminal trace-cache flush | `persistence:trace:${topicId}` | always `true` |
-| **ChannelAdapterListener** | text → IM platform | `channel:${channelId}:${chatId}` | `adapter.connected` |
-| **SseListener** | API-server SSE passthrough | `sse:${uuid}` | `!res.writableEnded` |
+`AiStreamManager` separates terminal work into three registries and runs them
+in this order:
 
-### Unified liveness policy
+1. `persistencePorts` write the durable attempt projection.
+2. `listeners` notify renderer, channel, and SSE consumers only after the
+   attempt is durably settled.
+3. `cleanupPorts` run only after the whole topic is quiescent.
 
-`AiStreamManager.dispatchToListeners` is the single funnel for terminal
-events (`onDone` / `onPaused` / `onError`). It snapshots listeners, orders
-them by `terminalPhase` (`persistence` → notification → `cleanup`), and then:
+`dispatchToListeners` calls `listener.isAlive()` before each notification and
+isolates listener failures. Persistence failures use stricter semantics: when
+both the terminal write and its fallback error marker fail, the attempt enters
+`persistence-blocked` **keeping its original outcome** (`done`/`aborted`/`error`;
+the persistence failure lives separately in `persistError`). Main retains the
+failed port ownership and every five seconds replays the ORIGINAL terminal
+write — a reply that completed cleanly before a transient database outage
+settles as `success` once storage recovers. Every terminal path and recovery
+passes through the same durable-settlement continuation planner: chat steers
+require success, while independent Agent queued/deferred work may retain the
+topic after an error but never after Stop. Only the
+durable-error-marker fallback demotes the outcome. No
+attempt terminal, topic barrier, or cleanup is published until one retry
+succeeds. Write-quiesce pauses these retries, and releasing the last hold
+re-kicks them immediately.
 
-- Calls `listener.isAlive()` before each invocation — `false` removes the
-  listener from `stream.listeners` (cleans up dead consumers).
-- Wraps each call in try/catch — one bad listener can't starve the rest.
-- Treats `TerminalPersistenceError` from a persistence-phase listener as a
-  control signal: skip ordinary notification listeners because the failure
-  callback already emitted the correcting error, but still run cleanup.
-- Logs by event name + listener id for easy triage.
+Stop is the explicit escape hatch while a topic is blocked: `abort()` gives the
+deferred write one immediate retry (storage may already be back — then the
+original outcome lands), and if it still fails, transitions the attempt through
+`abandon` → settled `error(persistError)` and publishes that terminal without a
+durable write. The DB row stays `pending` until the boot-time
+`reconcileStalePendingMessages` marks it `error`, so the published terminal and
+the eventual durable state converge. Abandon frees admission (`TOPIC_BUSY`
+lifts); a follow-up send fails fast on its own synchronous reservation if the
+database is still down. Shutdown does not abandon — recoveries are dropped and
+boot reconcile settles the rows, as before.
 
 `onChunk` keeps a synchronous contract (the execution loop can't `await`
 a listener) so it inlines the loop instead of going through
@@ -284,14 +305,14 @@ shape. On the `error` branch, `PersistenceListener` folds the
 and then calls `persistAssistant({ status: 'error' })`, so backends never
 have to know how to encode an error into a UIMessage — they just write.
 
-The listener owns the observer protocol: filter by `modelId`
+The listener owns the persistence protocol: filter by `modelId`
 (multi-model topics have one listener per execution), merge the error
 part exactly once, and fire `afterPersist` only when `status === 'success'`
 and `finalMessage` is present (best-effort). A terminal write failure first
-attempts `markTerminalError`, then invokes the required `onPersistFailed`
-callback, and always throws `TerminalPersistenceError` even if that callback
-throws. This prevents the manager from broadcasting the original terminal as
-success after persistence failed.
+attempts `markTerminalError`, then throws `TerminalPersistenceError` with the
+durability result. This prevents the manager from broadcasting the original
+terminal as success after persistence failed; the manager records each port
+that still lacks a durable marker for in-process recovery.
 
 This ordering intentionally trades terminal-notification latency for
 consistency: renderer, channel, and SSE terminal notifications wait for the
@@ -304,10 +325,13 @@ committed. Per-chunk delivery is unaffected.
 ```typescript
 interface ActiveStream {
   topicId: string
+  aggregate: TopicStreamAggregate                   // topic cycle + attempt state machine + control revisions
+  persistencePorts: Map<string, StreamPersistencePort> // durable attempt projection; settlement waits on them
+  cleanupPorts: Map<string, StreamCleanupPort>      // post-quiescence work (e.g. trace flush)
   executions: Map<UniqueModelId, StreamExecution>   // 1 entry single-model, N multi-model
-  listeners: Map<string, StreamListener>            // shared across executions
+  listeners: Map<string, StreamListener>            // notification consumers, shared across executions
   // 'pending' on creation; flips to 'streaming' on first chunk; derived
-  // from executions on terminal (done / aborted / error /
+  // from the aggregate on terminal (done / aborted / error /
   // awaiting-approval).
   status: TopicStreamStatus
   isMultiModel: boolean                             // fixed at create; tags onChunk's sourceModelId
@@ -318,9 +342,12 @@ interface ActiveStream {
 
 interface StreamExecution {
   modelId: UniqueModelId
+  attemptId: AttemptId      // unique per run, monotonic within the Main-process lifetime
   anchorMessageId?: string  // placeholder id for submit/regen, anchor id for continue
+  seedFromEmpty?: boolean   // renderer readers start from an empty anchor row
   abortController: AbortController
-  status: 'streaming' | 'done' | 'error' | 'aborted'
+  attempt: TopicAttempt     // attempt state record owned by the topic aggregate;
+                            // holds `pendingApprovalToolCallIds` for awaiting-approval
 
   // Per-execution ring buffer for reconnect replay. Hitting
   // `maxBufferChunks` drops the oldest entry and bumps `droppedChunks`.
@@ -328,14 +355,10 @@ interface StreamExecution {
   // Independent buffers prevent a chatty model from evicting a slower
   // model's replay (a shared buffer would).
   buffer: StreamChunkPayload[]
+  nextChunkSeq: number
   droppedChunks: number
 
   finalMessage?: CherryUIMessage
-
-  // Set the moment a `tool-approval-request` chunk arrives, cleared on
-  // response. Read by `resolveTerminalStatus` to surface
-  // `awaiting-approval` on the topic.
-  pendingApprovalToolCallIds?: Set<string>
 
   error?: SerializedError
   siblingsGroupId?: number
@@ -343,6 +366,7 @@ interface StreamExecution {
 
   // Transport-side timings owned by the execution loop — chunk-shape-agnostic.
   timings: TransportTimings
+  runtimeTiming: MessageRuntimeTimingCollector
 
   // OTel root span set as active context around runExecutionLoop so
   // AI SDK spans become children. Created by the context provider.
@@ -452,6 +476,8 @@ class AiStreamManager {
     prompt?: string
     messages?: CherryUIMessage[]
     listener: StreamListener | StreamListener[]
+    persistencePorts?: StreamPersistencePort[]
+    cleanupPorts?: StreamCleanupPort[]
   }): SendResult
 
   // ── Subscription management ───────────────────────────────────────
@@ -499,6 +525,8 @@ interface SendInput {
     abortController?: AbortController
   }>
   listeners: StreamListener[]
+  persistencePorts?: StreamPersistencePort[]
+  cleanupPorts?: StreamCleanupPort[]
   siblingsGroupId?: number
   liveExecutionChange?:
     | { mode: 'replace'; parentAnchorId: string; siblingsGroupId?: number }
@@ -622,7 +650,7 @@ AiStreamManager specifics:
 | Gate = dispatch admission | Checked inside the `withDispatchLock` callback (post-mutex re-check), BEFORE `prepareDispatch` writes the user/pending-assistant rows. `dispatch()` returns `{ mode: 'blocked', reason: 'paused' }`; `startAgentSessionRun` throws. Unlike JobManager, the AI gate rejects by design — a new turn is an execution start, not data at rest. |
 | Steer continuations suppressed, not rejected | `startNextChatTurn` returns before consuming the steer queue and records the topic; the last hold's disposal re-kicks it. The `steer-continuation` trigger is exempt from the `dispatch()` gate (it only originates from the gated `startNextChatTurn`; a grandfathered launch is drained via `inFlightChatContinuations`). |
 | Not gated | `send()` / `startRuntimeTurn()` (a continuation past its upstream gate must reach them), `streamPrompt()` (renderer-driven callers are covered by the restore UI block; chunks-only prompt streams write nothing), and `AiService.embedMany` (never routes through this manager) — knowledge indexing keeps working while quiesced. |
-| Drain wait-set | Gate-admitted `dispatchStreamRequest` promises until `manager.send()` hands them off to the stream registry; this covers async `prepareDispatch` work such as agent-session `validateSession()`. Then executions of streams carrying a `persistence:*` listener — listener-derived, not lifecycle-derived: chunks-only prompt streams (API gateway, orphan translate) are excluded, while a translate-with-persist carries a `TranslationBackend` persistence listener and IS drained. Plus in-flight steer-continuation launches and `TopicNamingService.inFlightWrites()` — the summary renames are spawned detached (`void backend.afterPersist(...)`), so a loopPromise settles before their DB write lands; the registry closes that gap. The set can grow while draining (an admission opens a stream, a settling loop spawns a naming write, or a grandfathered continuation opens a stream), so the drain is a fixed point over promise identities, bounded by `timeoutMs`. |
+| Drain wait-set | Gate-admitted `dispatchStreamRequest` promises until `manager.send()` hands them off to the stream registry; this covers async `prepareDispatch` work such as agent-session `validateSession()`. Then executions of streams whose `persistencePorts` registry is non-empty — port-derived, not lifecycle-derived: chunks-only prompt streams (API gateway, orphan translate) are excluded, while a translate-with-persist carries a `TranslationBackend` `PersistenceListener` in `persistencePorts` and IS drained. Plus in-flight terminal-persistence recoveries, steer-continuation launches, and `TopicNamingService.inFlightWrites()` — the summary renames are spawned detached (`void backend.afterPersist(...)`), so a loopPromise settles before their DB write lands; the registry closes that gap. The set can grow while draining (an admission opens a stream, a settling loop spawns a naming write, or a grandfathered continuation opens a stream), so the drain is a fixed point over promise identities, bounded by `timeoutMs`. |
 | Timeout | Never rejects; stragglers are not aborted (the orchestrator decides — see the job overview for why an abort would poison the snapshot). |
 
 `AgentSessionRuntimeService` gates its two autonomous turn starters (`startNextTurn` /
@@ -670,11 +698,13 @@ PersistentChatContextProvider.prepareDispatch
     ├─ resolveModels → [gpt-4o, claude-sonnet]
     ├─ siblingsGroupId = (monotonic counter)
     ├─ create one pending assistant placeholder per model (SQLite)
-    ├─ build listeners: subscriber + 2 PersistenceListener (one per backend)
+    ├─ build listeners: [subscriber]
+    ├─ build persistencePorts: 2 × PersistenceListener (one per model);
+    │  cleanupPorts: [TraceFlushListener]
     ├─ build models: 2 × { modelId, request, rootSpan }
     └─ return PreparedDispatch
 
-dispatchStreamRequest → manager.send({ models, listeners, siblingsGroupId })
+dispatchStreamRequest → manager.send({ models, listeners, persistencePorts, cleanupPorts, siblingsGroupId })
                           │
                           ├─ create ActiveStream (isMultiModel = true, 2 executions)
                           ├─ launch one execution loop per model, each with its own
@@ -718,6 +748,26 @@ A live follow-up is steered into the running turn via `connection.redirect()`
 enqueued on the session's `pendingTurns` for the next turn. `send()` only upserts
 the new subscriber. See
 [Agent Session Runtime → Live follow-up](./agent-session-runtime.md#live-follow-up).
+The manager registers the topic continuation only after all attempts are durable;
+the Agent runtime owns launching it. Stop crosses both boundaries: it terminates
+the aggregate continuation and asks the runtime to abort the live controller or
+invalidate a queued launch, so the inter-turn gap cannot escape cancellation.
+Pending assistant rows not yet handed to a stream persistence port remain
+runtime-owned. Stop snapshots any transition buffer, transfers the row to a
+detached terminal-recovery queue, and invalidates the session entry immediately.
+The queue writes `paused` with the buffered partial output and latest runtime resume
+token, then retries every five seconds after transient storage failures; a late trace
+refresh, suspend, or handoff completion therefore cannot reopen work after Stop.
+Ownership changes to the
+stream manager only after `startRuntimeTurn()` returns successfully, so a
+synchronous handoff failure follows the same durable recovery path as `error`.
+The runtime write is a pending-only conditional update: it cannot resurrect a deleted
+message or overwrite a terminal one. Stop holds aggregate quiescence through the
+first terminal attempt; if that attempt fails, the UI barrier is explicitly abandoned
+with the recovery's original outcome while the detached recovery stays queued for
+storage recovery and boot reconciliation. A delayed handoff failure is bound to the
+stream identity and continuation captured when it is registered, so an old recovery
+cannot terminate a newer cycle reusing the same topic id.
 
 ## End-to-end flows
 
@@ -726,15 +776,15 @@ duplicated; the rest are stream-manager-specific.
 
 | Flow | Trigger | Mechanism | Terminal / result |
 |---|---|---|---|
-| Submit (standard) | `Ai_Stream_Open` | `dispatchStreamRequest` → `prepareDispatch` (persist user msg, reserve placeholders, build listeners + models) → `manager.send` → N × `runExecutionLoop` | `Ai_StreamDone`; `PersistenceListener.persistAssistant`; chat lifecycle `scheduleCleanup(30 s)` |
+| Submit (standard) | `Ai_Stream_Open` | `dispatchStreamRequest` → `prepareDispatch` (persist user msg, reserve placeholders, build listeners + persistence/cleanup ports + models) → `manager.send` → N × `runExecutionLoop` | `Ai_StreamDone`; `PersistenceListener.persistAssistant`; chat lifecycle `scheduleCleanup(30 s)` |
 | Steering — chat resubmit | `Ai_Stream_Open` on a live chat topic | provider persists the steer user row + `enqueuePendingSteer` → `pendingSteers`; `steerYield` stops the running turn cleanly; `onExecutionDone` chains a `steer-continuation` | prior turn persisted as **`success`**; the continuation answers the steer — see [Steering](#steering) |
 | Agent-session follow-up | `Ai_Stream_Open` on a live `agent-session:*` topic | provider persists the user row, `enqueueUserMessage` steers via `connection.redirect()` (no abort) or queues on `pendingTurns`; `manager.send` upserts the subscriber → `{ mode: 'injected' }` | steer folds into the current turn (rolled at a `steer-boundary`), else the next turn starts from `pendingTurns` — see [Agent Session Runtime](./agent-session-runtime.md#live-follow-up) |
 | Tool-approval pause+resume | approval-request chunk → `awaiting-approval` | decision via `Ai_ToolApproval_Respond`; Claude-Agent unblocks `canUseTool`, MCP dispatches `continue-conversation` | card clears when the resumed stream broadcasts `pending` — see [Tool Approval](./tool-approval.md) |
-| Reconnect | `Ai_Stream_Attach` on mount | `manager.attach`: `not-found` / streaming (register listener + compact replay) / done-paused (`finalMessage(s)`) / error | live chunks resume, or the final row is returned; attach never changes runtime state |
-| Abort — user stop | `Ai_Stream_Abort` | per exec: `abortController.abort` → loop `signal` aborts → broadcast reader `cancel` → read loop `done` | partial persisted as **`paused`**; topic status → `aborted` (or `awaiting-approval` if an exec had it set) |
+| Reconnect | `Ai_Stream_Attach` on mount | `manager.attach`: `not-found` or register listener + one canonical replay plan shared by legacy/v2 | available tail is compacted and repaired consistently; attach never changes runtime state |
+| Abort — user stop | `Ai_Stream_Abort` | abort running executions; terminate aggregate continuations; for Agent topics also cancel runtime-owned live/queued work | partial persisted as **`paused`**; no continuation can launch through an inter-turn gap |
 | Abort — no subscribers | last `WebContentsListener` dies + `backgroundMode === 'abort'` | `onChunk` prunes dead listeners; `listeners.size === 0` → auto `abort(topicId, 'no-subscribers')` | partial persisted as **`paused`** — never silently `success` or leaked |
 | Multi-window | window B opens a live topic | B sends `Ai_Stream_Attach` → compact replay + its own `WebContentsListener`; each chunk fans out to A and B | both windows render the same chunks in sync |
-| Channel / Agent | `AiStreamManager.send` in-process (no IPC) | scenario differs only by listener composition (table below) | per-listener effect |
+| Channel / Agent | `AiStreamManager.send` in-process (no IPC) | scenario differs only by listener / port composition (table below) | per-consumer effect |
 
 **Topic status needs no `attach`.** Observers that only care "is this topic
 live?" (sidebar loading indicators, topic-list status dots) don't register a
@@ -742,19 +792,19 @@ live?" (sidebar loading indicators, topic-list status dots) don't register a
 `topic.stream.statuses.${topicId}`; observers read it via `useSharedCache`
 directly. `Ai_Stream_Attach` is only needed when a window wants live chunks.
 
-### Channel / Agent listener composition
+### Channel / Agent listener / port composition
 
 Channel adapters and the agent scheduler call `AiStreamManager.send`
 directly inside Main — no IPC. The scenario differences are entirely in the
-listener composition:
+listener / persistence-port composition:
 
-| Scenario | Listeners | Effect |
+| Scenario | Listeners + persistence ports | Effect |
 |---|---|---|
-| Renderer user message | `WebContentsListener` + `PersistenceListener` | live UI + persist |
-| Channel bot reply | `ChannelAdapterListener` + agent-session persistence listener | IM send + agents DB |
+| Renderer user message | `WebContentsListener` + `PersistenceListener` port | live UI + persist |
+| Channel bot reply | `ChannelAdapterListener` + agent-session persistence port | IM send + agents DB |
 | Channel + user both watching | above + `WebContentsListener(B)` | parallel fan-out |
-| API server SSE | `SseListener` + `PersistenceListener` | SSE push + persist |
-| Translate | `WebContentsListener` + `PersistenceListener(TranslationBackend)` | live overlay + writes `data-translation` part on success |
+| API server SSE | `SseListener` + `PersistenceListener` port | SSE push + persist |
+| Translate | `WebContentsListener` + `PersistenceListener(TranslationBackend)` port | live overlay + writes `data-translation` part on success |
 
 ## IPC contract
 
@@ -762,7 +812,7 @@ listener composition:
 
 | Channel | Payload | Response | Semantics |
 |---|---|---|---|
-| `Ai_Stream_Open` | `AiStreamOpenRequest` (`submit-message` \| `regenerate-message`) | `{ mode, activeExecutions?, reservedMessages?, preserveActiveNode? }` | Open / inject; provider routes by topicId |
+| `Ai_Stream_Open` | `AiStreamOpenRequest` (`submit-message` \| `regenerate-message`) | `{ mode, activeExecutions?, reservedMessages?, activeNodeDecision? }` | Open / inject; provider routes by topicId |
 | `Ai_Stream_Attach` | `{ topicId }` | `AiStreamAttachResponse` | Subscribe; returns compact replay when streaming |
 | `Ai_Stream_Detach` | `{ topicId }` | void | Unsubscribe (stream continues) |
 | `Ai_Stream_Abort` | `{ topicId }` | void | Stop current generation |
@@ -775,9 +825,9 @@ listener composition:
 
 | Channel | Payload | Notes |
 |---|---|---|
-| `Ai_StreamChunk` | `{ topicId, executionId?, chunk }` | Multi-model carries `executionId`; **only sent to attached windows** |
-| `Ai_StreamDone` | `{ topicId, executionId?, status, isTopicDone }` | `status ∈ { 'success', 'paused' }` — natural completion vs user abort; **only sent to attached windows** |
-| `Ai_StreamError` | `{ topicId, executionId?, isTopicDone, error }` | `SerializedError`; **only sent to attached windows** |
+| `Ai_StreamChunk` | `{ topicId, executionId?, attemptId?, anchorMessageId?, chunk }` | `attemptId` is the immutable runtime identity; **only sent to attached windows** |
+| `Ai_StreamDone` | `{ topicId, executionId?, attemptId?, anchorMessageId?, topicAttemptWatermark?, status, isTopicDone }` | `status ∈ { 'success', 'paused' }`; the watermark retires older attempts only when the topic is done; **only sent to attached windows** |
+| `Ai_StreamError` | `{ topicId, executionId?, attemptId?, anchorMessageId?, topicAttemptWatermark?, isTopicDone, error }` | `SerializedError`; the terminal attempt is settled before topic-level retirement; **only sent to attached windows** |
 
 Topic-level status transitions are NOT a bespoke IPC — they live in the
 SharedCache key `topic.stream.statuses.${topicId}` (Main `setShared` →
@@ -803,8 +853,9 @@ read-receipt: `entry.lastCompletedAt` (authoritative, bumped only on
 (cross-window shared cache, written by the renderer when the user
 acknowledges).
 
-**All traffic is keyed by topicId**; multi-model uses `executionId` to
-demux chunks per model.
+**All traffic is scoped by topicId**. Within a topic, renderer ownership is
+keyed by `attemptId`; the logical slot `(executionId, anchorMessageId)` selects
+the newest attempt, so stale terminal events cannot retire a replacement.
 
 **Topic status vs message status.** Don't conflate:
 
@@ -827,7 +878,7 @@ dispatchStreamRequest(manager, subscriber, req)
   → provider = providers.find(p => p.canHandle(req.topicId))
   → prepared = await provider.prepareDispatch(subscriber, req, { hasLiveStream })
   → result   = manager.send(prepared)        // ← the only manager.send call
-  → return { mode, activeExecutions?, reservedMessages?, preserveActiveNode? }
+  → return { mode, activeExecutions?, reservedMessages?, activeNodeDecision? }
 ```
 
 Providers only "prepare" — they never call `manager.send` directly. Two
@@ -854,14 +905,16 @@ interface ChatContextProvider {
 interface PreparedDispatch {
   topicId: string
   models: ReadonlyArray<{ modelId: UniqueModelId; request: AiStreamRequest; rootSpan?: Span }>
-  listeners: StreamListener[]   // subscriber + per-execution PersistenceListener(s)
+  listeners: StreamListener[]                // notification consumers (the subscriber)
+  persistencePorts?: StreamPersistencePort[] // per-execution PersistenceListener(s); durable write, gates settlement + drain
+  cleanupPorts?: StreamCleanupPort[]         // post-quiescence work (TraceFlushListener)
   pendingSteerUserMessageId?: string   // persistent steer branch only; marks the dispatch enqueue-only
   reservedMessages?: CherryUIMessage[] // user/assistant skeletons created for this dispatch
   siblingsGroupId?: number
   liveExecutionChange?:
-    | { mode: 'replace' }
-    | { mode: 'append'; groupAnchorMessageId: string; activateFallback: boolean }
-  preserveActiveNode?: boolean
+    | { mode: 'replace'; parentAnchorId: string; siblingsGroupId?: number }
+    | { mode: 'append'; groupAnchorMessageId: string; parentAnchorId: string; siblingsGroupId: number }
+  receipt?: DispatchCommandReceipt // immutable intent + admission + active-node decision
   lifecycle?: StreamLifecycle
 }
 

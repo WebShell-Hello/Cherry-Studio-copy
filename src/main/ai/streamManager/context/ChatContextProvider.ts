@@ -11,8 +11,9 @@ import type { UniqueModelId } from '@shared/data/types/model'
 import type { ReasoningEffortOption } from '@shared/types/aiSdk'
 
 import type { AiStreamRequest } from '../../types'
+import type { DispatchCommandReceipt } from '../admission'
 import type { StreamLifecycle } from '../lifecycle/StreamLifecycle'
-import type { StreamListener } from '../types'
+import type { StreamCleanupPort, StreamListener, StreamPersistencePort } from '../types'
 import type { MainDispatchRequest } from './dispatch'
 
 type PreparedLiveExecutionChange =
@@ -22,8 +23,6 @@ type PreparedLiveExecutionChange =
       groupAnchorMessageId: string
       parentAnchorId: string
       siblingsGroupId: number
-      /** Activate the reserved assistant if the live stream settles during preparation. */
-      activateFallback: boolean
     }
 
 export interface PreparedDispatch {
@@ -38,6 +37,8 @@ export interface PreparedDispatch {
     abortController?: AbortController
   }>
   listeners: StreamListener[]
+  persistencePorts?: StreamPersistencePort[]
+  cleanupPorts?: StreamCleanupPort[]
   /**
    * Set only by the persistent provider's live-submit (steer) branch: the id of the steer user row to
    * enqueue. Its presence is the explicit signal that this dispatch is enqueue-only — the dispatcher
@@ -54,8 +55,8 @@ export interface PreparedDispatch {
   siblingsGroupId?: number
   /** Change one execution in the current live reply group. */
   liveExecutionChange?: PreparedLiveExecutionChange
-  /** Reservation intentionally did not move the topic's active node. */
-  preserveActiveNode?: boolean
+  /** Immutable admission result consumed by the synchronous send handoff. */
+  receipt?: DispatchCommandReceipt
   /** Strategy for status broadcast, attach gating, cleanup. Omit → `chatLifecycle`. */
   lifecycle?: StreamLifecycle
 }

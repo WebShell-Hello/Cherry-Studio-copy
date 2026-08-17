@@ -1,5 +1,7 @@
+import type { AttemptId } from '@shared/ai/attempt'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { DispatchCommandReceipt, StreamIntent } from '../../admission'
 import type { StreamListener } from '../../types'
 import type { MainDispatchRequest } from '../dispatch'
 
@@ -16,7 +18,14 @@ const mocks = vi.hoisted(() => ({
   runtimeBeginTurn: vi.fn(),
   runtimeEnqueueUserMessage: vi.fn(),
   runtimeIsSessionBusy: vi.fn(),
-  runtimeValidateSession: vi.fn()
+  runtimeValidateSession: vi.fn(),
+  issueDispatchCommandReceipt: vi.fn(
+    (_topicId: string, intent: StreamIntent): DispatchCommandReceipt => ({
+      intent,
+      admission: { mode: 'start-new' },
+      activeNodeDecision: { move: 'advance' }
+    })
+  )
 }))
 
 vi.mock('@data/services/AgentSessionService', () => ({
@@ -130,6 +139,28 @@ describe('AgentChatContextProvider', () => {
           beginTurn: mocks.runtimeBeginTurn,
           enqueueUserMessage: mocks.runtimeEnqueueUserMessage,
           isSessionBusy: mocks.runtimeIsSessionBusy
+        }
+      }
+      if (name === 'AiStreamManager') {
+        return {
+          issueDispatchCommandReceipt: mocks.issueDispatchCommandReceipt,
+          commitDispatchCommand: (
+            _topicId: string,
+            intent: StreamIntent,
+            commit: (receipt: DispatchCommandReceipt) => unknown
+          ) => commit(mocks.issueDispatchCommandReceipt(_topicId, intent)),
+          reserveDispatchCommand: (
+            _topicId: string,
+            intent: StreamIntent,
+            modelCount: number,
+            commit: (receipt: DispatchCommandReceipt) => unknown
+          ) => {
+            const receipt: DispatchCommandReceipt = {
+              ...mocks.issueDispatchCommandReceipt(_topicId, intent),
+              reservedAttemptIds: Array.from({ length: modelCount }, (_, index) => (index + 1) as AttemptId)
+            }
+            return { receipt, value: commit(receipt) }
+          }
         }
       }
       throw new Error(`Unexpected application.get(${name})`)

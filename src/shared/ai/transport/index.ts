@@ -18,6 +18,7 @@ export {
 } from './persistedToolOutput'
 export type {
   ActiveExecution,
+  ActiveNodeDecision,
   AiAgentSessionWarmCloseRequest,
   AiAgentSessionWarmRequest,
   AiChatRequestBody,
@@ -35,9 +36,16 @@ export type {
   ApprovalDecision,
   ComposerChatTarget,
   ComposerQueuedMessagePayload,
+  StreamAttachAttemptSnapshot,
+  StreamAttachSnapshot,
   StreamChunkPayload,
   StreamDonePayload,
   StreamErrorPayload,
+  StreamProtocolAttemptSettledEvent,
+  StreamProtocolChunkEvent,
+  StreamProtocolEvent,
+  StreamProtocolReplayChunkEvent,
+  StreamProtocolTopicQuiescedEvent,
   TopicStatusSnapshotEntry,
   TopicStreamStatus
 } from './stream'
