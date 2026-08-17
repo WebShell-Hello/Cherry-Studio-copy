@@ -209,7 +209,8 @@
       "type": "Agent 圖示"
     },
     "input": {
-      "placeholder": "輸入訊息，按 {{key}} 傳送，輸入 / 搜尋路徑或指令，輸入 @ 引用檔案或工作階段"
+      "placeholder": "輸入訊息，按 {{key}} 傳送，輸入 / 搜尋路徑或指令，輸入 @ 引用檔案或工作階段",
+      "placeholder_streaming": "[to be translated]:Agent is working — {{sendKey}} queues a follow-up, {{steerKey}} steers it now."
     },
     "list": {
       "error": {
@@ -662,13 +663,16 @@
           },
           "auto": {
             "description": "無需逐次批准，安全檢查會攔截風險操作。",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "智慧批准",
-            "warning": "需要模型支援；部分模型可能忽略此模式或仍逐次詢問。"
+            "warning": "需要模型支援；部分模型可能忽略此模式或仍逐次詢問。",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "略過權限檢查，可刪除檔案、存取網路。",
             "title": "完全存取",
-            "warning": "危險：大多數工具無需核准即可執行；明確的安全阻擋規則仍然生效。"
+            "warning": "危險：大多數工具無需核准即可執行；明確的安全阻擋規則仍然生效。",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "切換模式會更新自動預先授權的工具。",
@@ -1096,6 +1100,10 @@
           "description": "編輯檔案",
           "label": "編輯檔案"
         },
+        "exit_plan_mode": {
+          "description": "[to be translated]:Present the plan for review and leave plan mode on approval",
+          "label": "[to be translated]:Exit plan mode"
+        },
         "find": {
           "description": "尋找檔案",
           "label": "尋找檔案"
@@ -1107,6 +1115,14 @@
         "grep": {
           "description": "搜尋檔案內容",
           "label": "搜尋檔案內容"
+        },
+        "interrupt_agent": {
+          "description": "[to be translated]:Stop a background subagent's current turn",
+          "label": "[to be translated]:Interrupt subagent"
+        },
+        "list_agents": {
+          "description": "[to be translated]:List background subagents and their status",
+          "label": "[to be translated]:List subagents"
         },
         "ls": {
           "description": "列出目錄內容",
@@ -1120,9 +1136,21 @@
           "description": "使用支援視覺的模型讀取 PNG、JPEG、WebP 或 GIF 圖片",
           "label": "讀取圖片"
         },
+        "send_message": {
+          "description": "[to be translated]:Send a follow-up message to a background subagent",
+          "label": "[to be translated]:Message subagent"
+        },
         "skill": {
           "description": "載入啟用技能的完整指令",
           "label": "載入技能指令"
+        },
+        "subagent": {
+          "description": "[to be translated]:Delegate a task to a background subagent that can be messaged later",
+          "label": "[to be translated]:Delegate to subagent"
+        },
+        "subagent_fork": {
+          "description": "[to be translated]:Delegate a follow-up task to a subagent seeded with this conversation",
+          "label": "[to be translated]:Fork subagent"
         },
         "todo_write": {
           "description": "管理任務清單",
@@ -2666,7 +2694,6 @@
       "503": "服務無法使用，請稍後再試",
       "504": "閘道器逾時，請稍後再試"
     },
-    "image_unreadable_for_non_vision_model": "所選模型不支援圖片，且 Cherry Studio 無法從附件中擷取可讀文字。請選擇支援視覺的模型，或移除圖片後再試一次。",
     "lastError": "最後錯誤",
     "maxEmbeddingsPerCall": "每次呼叫的最大嵌入",
     "message": "錯誤訊息",
@@ -3217,6 +3244,8 @@
         "delete_confirm_title": "確認批次刪除",
         "loaded_only_hint": "僅作用於已載入項，共 {{total}} 項",
         "reindex": "重新索引",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "已選 {{count}} 項"
       },
       "chunks_count": "{{count}} 個片段",
@@ -3552,6 +3581,11 @@
               "claude_code": "增強：Claude Agent",
               "dsh": "DeepSeek Harness",
               "pi": "快速：Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
             }
           },
           "small_model": {
@@ -7438,8 +7472,11 @@
         "confirm_delete_message": "刪除訊息前確認",
         "confirm_regenerate_message": "重新產生訊息前確認",
         "enable_quick_triggers": "啟用 / 觸發輸入快速面板",
+        "newline_shortcuts": "[to be translated]:Line break shortcut",
         "send_shortcuts": "傳送快捷鍵",
         "show_estimated_tokens": "顯示預估 Token 數",
+        "steer_shortcuts": "[to be translated]:Steer shortcut",
+        "steer_shortcuts_hint": "[to be translated]:While an Agent is running, this sends your message into the current turn right away to steer it; the send shortcut queues it until the turn ends.",
         "title": "輸入設定"
       },
       "layout": {

@@ -209,7 +209,8 @@
       "type": "Icône de l'agent"
     },
     "input": {
-      "placeholder": "Entrez votre message ici, envoyez avec {{key}} - @ sélectionner le chemin, / sélectionner la commande"
+      "placeholder": "Entrez votre message ici, envoyez avec {{key}} - @ sélectionner le chemin, / sélectionner la commande",
+      "placeholder_streaming": "[to be translated]:Agent is working — {{sendKey}} queues a follow-up, {{steerKey}} steers it now."
     },
     "list": {
       "error": {
@@ -662,13 +663,16 @@
           },
           "auto": {
             "description": "S'exécute sans demandes de routine. Un contrôle de sécurité bloque les actions risquées.",
+            "description_pi": "[to be translated]:Works on its own. Asks when it recognizes a risky action.",
             "title": "Approuver pour moi",
-            "warning": "Nécessite un modèle compatible ; les autres peuvent l'ignorer ou continuer à demander."
+            "warning": "Nécessite un modèle compatible ; les autres peuvent l'ignorer ou continuer à demander.",
+            "warning_pi": "[to be translated]:Recognition is best-effort; an unusual command can still slip through."
           },
           "bypassPermissions": {
             "description": "Ignore les contrôles d'autorisation. Peut supprimer des fichiers et utiliser le réseau.",
             "title": "Accès complet",
-            "warning": "Utiliser avec prudence — tous les outils s'exécuteront sans demander d'approbation."
+            "warning": "Utiliser avec prudence — tous les outils s'exécuteront sans demander d'approbation.",
+            "warning_pi": "[to be translated]:Dangerous — nothing is ever asked except for disabled tools, including file deletion and network access."
           },
           "confirmChange": {
             "description": "Le changement de mode met à jour les outils approuvés automatiquement.",
@@ -1096,6 +1100,10 @@
           "description": "Modifier des fichiers",
           "label": "Modifier des fichiers"
         },
+        "exit_plan_mode": {
+          "description": "[to be translated]:Present the plan for review and leave plan mode on approval",
+          "label": "[to be translated]:Exit plan mode"
+        },
         "find": {
           "description": "Trouver des fichiers",
           "label": "Trouver des fichiers"
@@ -1107,6 +1115,14 @@
         "grep": {
           "description": "Rechercher dans le contenu des fichiers",
           "label": "Rechercher dans le contenu des fichiers"
+        },
+        "interrupt_agent": {
+          "description": "[to be translated]:Stop a background subagent's current turn",
+          "label": "[to be translated]:Interrupt subagent"
+        },
+        "list_agents": {
+          "description": "[to be translated]:List background subagents and their status",
+          "label": "[to be translated]:List subagents"
         },
         "ls": {
           "description": "Lister le contenu du répertoire",
@@ -1120,9 +1136,21 @@
           "description": "Lit un fichier PNG, JPEG, WebP ou GIF avec un modèle doté de capacités visuelles",
           "label": "Lire une image"
         },
+        "send_message": {
+          "description": "[to be translated]:Send a follow-up message to a background subagent",
+          "label": "[to be translated]:Message subagent"
+        },
         "skill": {
           "description": "[to be translated]:Load the full instructions of an enabled skill",
           "label": "[to be translated]:Load skill instructions"
+        },
+        "subagent": {
+          "description": "[to be translated]:Delegate a task to a background subagent that can be messaged later",
+          "label": "[to be translated]:Delegate to subagent"
+        },
+        "subagent_fork": {
+          "description": "[to be translated]:Delegate a follow-up task to a subagent seeded with this conversation",
+          "label": "[to be translated]:Fork subagent"
         },
         "todo_write": {
           "description": "[to be translated]:Manage the task list",
@@ -2666,7 +2694,6 @@
       "503": "Service indisponible, veuillez réessayer plus tard.",
       "504": "Délai d'expiration de la passerelle, veuillez réessayer plus tard."
     },
-    "image_unreadable_for_non_vision_model": "Le modèle sélectionné ne prend pas en charge les images, et Cherry Studio n'a pas pu extraire de texte lisible de la pièce jointe. Choisissez un modèle compatible avec la vision ou supprimez l'image et réessayez.",
     "lastError": "Dernière erreur",
     "maxEmbeddingsPerCall": "Nombre maximal d'embeddings par appel",
     "message": "Erreur message",
@@ -3217,6 +3244,8 @@
         "delete_confirm_title": "Supprimer les sources de données sélectionnées ?",
         "loaded_only_hint": "S'applique uniquement aux éléments chargés ({{total}} au total)",
         "reindex": "Réindexer",
+        "reindex_none_eligible": "[to be translated]:All selected data sources are still processing and cannot be reindexed yet",
+        "reindex_skipped": "[to be translated]:Skipped {{count}} data source(s) still processing",
         "selected_count": "{{count}} sélectionné"
       },
       "chunks_count": "{{count}} morceaux",
@@ -3552,6 +3581,11 @@
               "claude_code": "Avancé : Claude Agent",
               "dsh": "[to be translated]:DeepSeek Harness",
               "pi": "Rapide : Pi"
+            },
+            "option_description": {
+              "claude_code": "[to be translated]:More capable — plan mode and per-tier models",
+              "dsh": "[to be translated]:Broad provider support with goal-driven execution",
+              "pi": "[to be translated]:Faster responses, lower overhead"
             }
           },
           "small_model": {
@@ -7438,8 +7472,11 @@
         "confirm_delete_message": "Confirmer avant de supprimer le message",
         "confirm_regenerate_message": "Confirmer avant de régénérer le message",
         "enable_quick_triggers": "Activer les menus rapides avec '/' et '@'",
+        "newline_shortcuts": "[to be translated]:Line break shortcut",
         "send_shortcuts": "Raccourcis d'envoi",
         "show_estimated_tokens": "Afficher le nombre estimatif de tokens",
+        "steer_shortcuts": "[to be translated]:Steer shortcut",
+        "steer_shortcuts_hint": "[to be translated]:While an Agent is running, this sends your message into the current turn right away to steer it; the send shortcut queues it until the turn ends.",
         "title": "Paramètres d'entrée"
       },
       "layout": {

@@ -1464,6 +1464,7 @@ export default function ComposerSurfaceRuntime({
           hasCustomHeight ? COMPOSER_EDITOR_EXPANDED_MAX_HEIGHT_CLASS : COMPOSER_EDITOR_COLLAPSED_MAX_HEIGHT_CLASS,
           hasCustomHeight && 'h-full'
         ),
+        dir: 'auto',
         style: editorElementStyle
       },
       handleKeyDown: (view: EditorView, event: KeyboardEvent) => {
