@@ -5501,6 +5501,9 @@
     "clipboard": {
       "empty": "Το πινάκιδα κόπων είναι άδειο"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Απάντηση σ' αυτή την ερώτηση",
       "explanation": "Εξήγηση",
@@ -8254,6 +8257,8 @@
       "click_tray_to_show": "Επιλέξτε την εικόνα στο πίνακα για να ενεργοποιήσετε",
       "enable_quick_assistant": "Ενεργοποίηση γρήγορου βοηθού",
       "read_clipboard_at_startup": "Αναγνωρίζει το πρόχειρο κατά την εκκίνηση",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Γρήγορος βοηθός",
       "use_shortcut_to_show": "Κάντε δεξικό κλικ στην εικόνα του πίνακα ή χρησιμοποιήστε την συντομεύση για να ενεργοποιήσετε"
     },

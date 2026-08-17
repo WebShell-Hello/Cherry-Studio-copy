@@ -5501,6 +5501,9 @@
     "clipboard": {
       "empty": "Clipboardul este gol"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "Răspunde la această întrebare",
       "explanation": "Explicație",
@@ -8254,6 +8257,8 @@
       "click_tray_to_show": "Fă clic pe pictograma din zona de notificare pentru a începe",
       "enable_quick_assistant": "Activează Asistentul rapid",
       "read_clipboard_at_startup": "Citește clipboardul la pornire",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "Asistent rapid",
       "use_shortcut_to_show": "Clic dreapta pe pictograma din zona de notificare sau folosește comenzile rapide pentru a începe"
     },

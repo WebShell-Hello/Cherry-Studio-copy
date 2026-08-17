@@ -5501,6 +5501,9 @@
     "clipboard": {
       "empty": "剪貼簿為空"
     },
+    "errors": {
+      "save_conversation_failed": "[to be translated]:This conversation could not be saved. Retry before starting a new conversation."
+    },
     "feature": {
       "chat": "回答此問題",
       "explanation": "解釋說明",
@@ -8254,6 +8257,8 @@
       "click_tray_to_show": "點選系統匣圖示啟動",
       "enable_quick_assistant": "啟用快速助理",
       "read_clipboard_at_startup": "啟動時讀取剪貼簿",
+      "save_conversations": "[to be translated]:Save conversations to assistant history",
+      "save_conversations_tooltip": "[to be translated]:Saved after the first response and shown under the selected assistant. Available only in Assistant mode.",
       "title": "快速助理",
       "use_shortcut_to_show": "在系統匣圖示上按一下滑鼠右鍵，或使用快捷鍵啟動"
     },
