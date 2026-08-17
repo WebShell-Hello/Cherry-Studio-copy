@@ -7659,7 +7659,7 @@
         "progress_hint": "Sie können diesen Bereich schließen; die Prüfung wird im Hintergrund fortgesetzt.",
         "progress_title": "Gesundheitsprüfung wird ausgeführt",
         "retry": "Erneut prüfen",
-        "select_api_key": "API-Schlüssel auswählen: ",
+        "select_api_key": "API-Schlüssel auswählen",
         "single": "Einzeln",
         "skip_reason_generation_cost": "Der Health-Check dieses Modells würde {{output}} erzeugen und Kontingent verbrauchen, daher wird er standardmäßig übersprungen.",
         "skip_reason_unsupported_probe": "Dieser Modelltyp verfügt noch über keine kostengünstige Health-Check-Option, daher wird er standardmäßig übersprungen.",

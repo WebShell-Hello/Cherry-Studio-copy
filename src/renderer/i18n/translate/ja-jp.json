@@ -7659,7 +7659,7 @@
         "progress_hint": "実行中は下の一覧を確認してください。完了すると、一覧の上に概要が表示されます。",
         "progress_title": "ヘルスチェックを実行中",
         "retry": "もう一度チェック",
-        "select_api_key": "使用するAPIキーを選択：",
+        "select_api_key": "使用するAPIキーを選択",
         "single": "単一",
         "skip_reason_generation_cost": "このモデルのヘルスチェックは {{output}} を生成し、クォータを消費するため、デフォルトでスキップされます。",
         "skip_reason_unsupported_probe": "このモデルタイプにはまだ低コストのヘルスチェックが存在しないため、デフォルトでスキップされます。",

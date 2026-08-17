@@ -7659,7 +7659,7 @@
         "progress_hint": "Puedes cerrar este panel; la comprobación continuará en segundo plano.",
         "progress_title": "Ejecutando la verificación de estado",
         "retry": "Comprobar de nuevo",
-        "select_api_key": "Seleccionar clave API a usar:",
+        "select_api_key": "Seleccionar clave API a usar",
         "single": "Individual",
         "skip_reason_generation_cost": "La verificación de salud de este modelo generaría {{output}} y consumiría cuota, por lo que se omite por defecto.",
         "skip_reason_unsupported_probe": "Este tipo de modelo aún no tiene una verificación de salud de bajo costo, por lo que se omite por defecto.",

@@ -7659,7 +7659,7 @@
         "progress_hint": "Pendant la vérification, surveillez la liste ci-dessous. Une fois terminée, un bref résumé apparaît au-dessus de la liste.",
         "progress_title": "Vérification de l’état des modèles",
         "retry": "Vérifier à nouveau",
-        "select_api_key": "Sélectionner la clé API à utiliser :",
+        "select_api_key": "Sélectionner la clé API à utiliser",
         "single": "Unique",
         "skip_reason_generation_cost": "La vérification d'état de ce modèle générerait {{output}} et consommerait du quota, elle est donc ignorée par défaut.",
         "skip_reason_unsupported_probe": "Ce type de modèle ne dispose pas encore de vérification d’intégrité à faible coût, il est donc ignoré par défaut.",
