@@ -225,6 +225,8 @@ interface AgentRightPaneScopeProps extends Omit<AgentRightPaneMeta, 'conversatio
   revealRequest?: ResourceListRevealRequest
   messages: CherryUIMessage[]
   partsByMessageId: Record<string, CherryMessagePart[]>
+  hasOlder?: boolean
+  loadOlder?: () => void
 }
 
 const AgentRightPaneMetaContext = createContext<AgentRightPaneMeta | null>(null)
@@ -386,7 +388,9 @@ function AgentRightPaneStateProvider({
   onOpenChange,
   onFileNavigationRequestChange,
   userOpenIntentSeq,
-  revealRequest
+  revealRequest,
+  hasOlder,
+  loadOlder
 }: AgentRightPaneScopeProps) {
   const { t } = useTranslation()
   const [enableDeveloperMode] = usePreference('app.developer_mode.enabled')
@@ -430,6 +434,15 @@ function AgentRightPaneStateProvider({
   useEffect(() => {
     setFlowTabState((current) => (current.sessionId === sessionId ? current : { sessionId, tab: null }))
   }, [sessionId])
+
+  // Load one additional page of messages on mount when the conversation exceeds
+  // PAGE_SIZE (50). This doubles the visible message window to 100 (≈50 turns),
+  // so task records stay in the status panel for all but the longest sessions.
+  // Deeper pages are loaded incrementally as the user scrolls the message list.
+  useEffect(() => {
+    if (!hasOlder || !loadOlder) return
+    loadOlder()
+  }, [hasOlder, loadOlder])
 
   const requestFileTransition = useCallback(
     (transition: () => void) => {
@@ -1023,6 +1036,8 @@ function AgentStatusRightPanel({ active }: RightPanelComponentProps<AgentRightPa
   const actions = useAgentRightPaneActions()
   const { t } = useTranslation()
   const status = useAgentRightPaneStatus(active)
+  const runtime = useAgentRightPaneRuntime()
+  const turnCount = runtime.messages.filter((m) => m.role === 'assistant').length
   const { usage, percentage, maxTokens } = useAgentSessionContextUsage(meta.sessionId, meta.model)
   const compaction = useAgentSessionCompaction(meta.sessionId)
   const isCompacting = compaction.status === 'compacting'
@@ -1030,6 +1045,12 @@ function AgentStatusRightPanel({ active }: RightPanelComponentProps<AgentRightPa
 
   return (
     <div className="h-full space-y-4 overflow-auto p-3 text-sm">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-medium text-foreground text-sm">{t('agent.right_pane.status.session_info')}</h3>
+        <Badge variant="outline" className="text-[11px]">
+          {t('agent.right_pane.status.turn_count', { count: turnCount })}
+        </Badge>
+      </div>
       {status.tasks.length > 0 && (
         <section className="space-y-2">
           <div className="flex items-center justify-between gap-2">
