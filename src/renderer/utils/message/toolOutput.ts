@@ -56,3 +56,26 @@ export function extractOutputMetadata(output: unknown): { response: unknown; met
 export function normalizeToolOutputResponse(output: unknown): unknown {
   return extractOutputMetadata(output).response
 }
+
+/**
+ * Recover a structured payload when a runtime persists an MCP result as its
+ * single JSON text block. Callers opt into this only where a structured JSON
+ * contract is expected; mixed, non-text and malformed content stays untouched.
+ */
+export function normalizeSerializedMcpTextContent(output: unknown): unknown {
+  const content = isMcpContentArray(output)
+    ? output
+    : isRecord(output) && isMcpContentArray(output.content)
+      ? output.content
+      : undefined
+  if (content?.length !== 1) return output
+
+  const block = content[0]
+  if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') return output
+
+  try {
+    return JSON.parse(block.text)
+  } catch {
+    return output
+  }
+}
