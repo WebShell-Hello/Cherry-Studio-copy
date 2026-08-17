@@ -429,7 +429,7 @@
       },
       "display": {
         "agent": "Agente",
-        "time": "Tiempo",
+        "time": "Tarea",
         "title": "Modo de visualización",
         "workdir": "Carpeta de trabajo"
       },
@@ -456,6 +456,7 @@
         "collapse": "Contraer visualización",
         "collapse_all": "Contraer todo",
         "conversation": "Conversaciones",
+        "drag_hint": "Arrastra para reordenar. Arrastra las tareas para ajustar los grupos mostrados y ocultos.",
         "earlier": "Anterior",
         "expand_all": "Expandir todo",
         "no_workdir": "Sin carpeta de trabajo",
@@ -464,8 +465,7 @@
         "this_week": "Esta semana",
         "today": "Hoy",
         "unknown_agent": "Agente desconocido",
-        "unknown_agent_tip": "Este es un grupo de sesión histórico sin agente, no un agente real. Es solo de visualización y no puede continuar ejecutándose.",
-        "yesterday": "Ayer"
+        "unknown_agent_tip": "Este es un grupo de sesión histórico sin agente, no un agente real. Es solo de visualización y no puede continuar ejecutándose."
       },
       "label_one": "Sesión",
       "label_other": "Sesiones",
@@ -1985,7 +1985,7 @@
       "display": {
         "assistant": "Asistente",
         "tag": "Etiqueta",
-        "time": "Tiempo",
+        "time": "Conversación",
         "title": "Modo de visualización"
       },
       "draft": "Borrador",
@@ -2052,14 +2052,10 @@
       "group": {
         "collapse": "Contraer visualización",
         "collapse_all": "Contraer todo",
-        "earlier": "Anterior",
         "expand_all": "Expandir todo",
         "show_more": "Expandir pantalla",
-        "this_week": "Esta semana",
-        "today": "Hoy",
         "unknown_assistant": "Asistente No Vinculado",
-        "unknown_assistant_tip": "Este es un grupo de conversación histórico sin un asistente, no un asistente real. Mueva la conversación a un asistente existente para continuar.",
-        "yesterday": "Ayer"
+        "unknown_assistant_tip": "Este es un grupo de conversación histórico sin un asistente, no un asistente real. Mueva la conversación a un asistente existente para continuar."
       },
       "list": "Lista de temas",
       "manage": {
@@ -2535,11 +2531,15 @@
     "sessions": "Sesiones",
     "settings": "Configuración",
     "sort": {
+      "activity_at": "Hora de actividad",
+      "created_at": "Hora de creación",
+      "manual_order": "Orden manual",
       "pinyin": {
         "asc": "Ordenar por pinyin ascendente",
         "desc": "Ordenar por pinyin descendente",
         "label": "Ordenar por pinyin"
-      }
+      },
+      "title": "Orden de clasificación"
     },
     "stop": "Detener",
     "subscribe": "Suscribirse",
@@ -3026,8 +3026,6 @@
       "filter": {
         "selectAgent": "Seleccionar un agente",
         "selectAssistant": "Seleccionar un asistente",
-        "statusLabel": "Estado",
-        "statusPlaceholder": "Seleccionar estado",
         "unlinkedAssistant": "Asistente no vinculado"
       },
       "loading": {
@@ -3039,11 +3037,6 @@
       "searchSession": "Buscar tareas...",
       "searchTopic": "Buscar conversaciones...",
       "shortTitle": "Historia",
-      "status": {
-        "completed": "Completado",
-        "failed": "Falló",
-        "running": "Corriendo"
-      },
       "table": {
         "actions": "Acciones",
         "conversation": "Conversación",

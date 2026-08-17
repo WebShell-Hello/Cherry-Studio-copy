@@ -19,6 +19,7 @@ const virtualMocks = vi.hoisted(() => ({
         size: 40
       })),
     getTotalSize: () => options.count * 40,
+    getVirtualIndexes: () => Array.from({ length: options.count }, (_, index) => index),
     measure: vi.fn(),
     measureElement: vi.fn(),
     scrollElement: null,
@@ -134,6 +135,7 @@ import {
 } from '../ResourceList'
 import type { ResourceListContextValue, ResourceListItemBase } from '../ResourceListContext'
 import { RESOURCE_LIST_DEFAULT_ROW_LAYOUT } from '../resourceListLayout'
+import { ResourceListRemoteGroupService } from '../ResourceListRemoteGroups'
 
 afterEach(() => {
   dndMocks.droppableData.clear()
@@ -348,7 +350,7 @@ describe('ResourceList', () => {
     })
   })
 
-  it('keeps seeded groups before item-derived groups and toggles empty select-first groups', () => {
+  it('keeps seeded groups before item-derived groups and toggles empty select-first groups', async () => {
     const Provider = ResourceList.Provider<TestItem>
     const onGroupHeaderSelectItem = vi.fn()
     const onCollapsedStateChange = vi.fn()
@@ -386,8 +388,10 @@ describe('ResourceList', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Empty Topic' }))
 
+    await waitFor(() => {
+      expect(onCollapsedStateChange).toHaveBeenCalledWith(['empty-topic'])
+    })
     expect(onGroupHeaderSelectItem).not.toHaveBeenCalled()
-    expect(onCollapsedStateChange).toHaveBeenCalledWith(['empty-topic'])
   })
 
   it('ignores invalid controlled collapsed state from stale persisted cache', () => {
@@ -419,7 +423,7 @@ describe('ResourceList', () => {
     })
   })
 
-  it('lets callers handle empty select-first group clicks', () => {
+  it('lets callers handle empty select-first group clicks', async () => {
     const Provider = ResourceList.Provider<TestItem>
     const onEmptyGroupHeaderClick = vi.fn()
     const onCollapsedStateChange = vi.fn()
@@ -452,9 +456,11 @@ describe('ResourceList', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Empty Topic' }))
 
-    expect(onEmptyGroupHeaderClick).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'empty-topic', label: 'Empty Topic' })
-    )
+    await waitFor(() => {
+      expect(onEmptyGroupHeaderClick).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'empty-topic', label: 'Empty Topic' })
+      )
+    })
     expect(onCollapsedStateChange).not.toHaveBeenCalled()
   })
 
@@ -1613,6 +1619,7 @@ describe('ResourceList', () => {
       'group-has-[:focus-visible]/resource-list-group:flex',
       'group-has-data-[state=open]/resource-list-group:flex'
     )
+    expect(sessionChevron!).toHaveClass('size-3')
     expect(sessionChevron!.style.transform).toBe('rotate(90deg)')
 
     fireEvent.click(sessionButton)
@@ -1752,6 +1759,56 @@ describe('ResourceList', () => {
       collapsedGroups: ['session'],
       selectedId: 'alpha'
     })
+  })
+
+  it('activates an inactive group without changing expansion before toggling the active group', async () => {
+    const onGroupHeaderActivate = vi.fn()
+    const Provider = ResourceList.Provider<TestItem>
+
+    function ActivationHarness() {
+      const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
+      const [collapsedGroups, setCollapsedGroups] = useState<string[]>(['session'])
+
+      return (
+        <Provider
+          items={ITEMS}
+          groupBy={(item) => ({ id: item.kind, label: item.kind })}
+          groupHeaderClickBehavior="select-first-then-toggle"
+          getGroupHeaderSelected={(group) => group.id === activeGroupId}
+          onGroupHeaderActivate={(group) => {
+            onGroupHeaderActivate(group.id)
+            setActiveGroupId(group.id)
+          }}
+          collapsedState={collapsedGroups}
+          onCollapsedStateChange={setCollapsedGroups}>
+          <ResourceList.Frame>
+            <ResourceList.VirtualItems<TestItem>
+              renderItem={(item) => (
+                <ResourceList.Item item={item}>
+                  <span>{item.name}</span>
+                </ResourceList.Item>
+              )}
+            />
+          </ResourceList.Frame>
+        </Provider>
+      )
+    }
+
+    render(<ActivationHarness />)
+
+    const sessionGroupButton = screen.getByRole('button', { name: 'session' })
+    expect(sessionGroupButton).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(sessionGroupButton)
+
+    await waitFor(() => expect(onGroupHeaderActivate).toHaveBeenCalledWith('session'))
+    expect(sessionGroupButton).toHaveAttribute('aria-current', 'true')
+    expect(sessionGroupButton).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(sessionGroupButton)
+
+    expect(onGroupHeaderActivate).toHaveBeenCalledTimes(1)
+    expect(sessionGroupButton).toHaveAttribute('aria-expanded', 'true')
   })
 
   it('folds a group open from its chevron without selecting anything in it', () => {
@@ -2024,6 +2081,49 @@ describe('ResourceList', () => {
     expect(viewport).toHaveAttribute('data-scrolling', 'false')
   })
 
+  it('notifies once when the shared list viewport reaches the pagination threshold', () => {
+    const onEndReached = vi.fn()
+    const Provider = ResourceList.Provider<TestItem>
+    const renderList = (callback: () => void) => (
+      <Provider items={ITEMS}>
+        <ResourceList.Frame>
+          <ResourceList.Body<TestItem>
+            onEndReached={callback}
+            renderItem={(item) => (
+              <ResourceList.Item item={item}>
+                <span>{item.name}</span>
+              </ResourceList.Item>
+            )}
+          />
+        </ResourceList.Frame>
+      </Provider>
+    )
+    const view = render(renderList(onEndReached))
+
+    const viewport = screen.getByRole('listbox')
+    expect(screen.queryByRole('button', { name: 'Show more' })).not.toBeInTheDocument()
+    expect(onEndReached).not.toHaveBeenCalled()
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 200 },
+      scrollHeight: { configurable: true, value: 1000 },
+      scrollTop: { configurable: true, value: 0, writable: true }
+    })
+    fireEvent.scroll(viewport)
+    viewport.scrollTop = 650
+    fireEvent.scroll(viewport)
+    fireEvent.scroll(viewport)
+    expect(onEndReached).toHaveBeenCalledTimes(1)
+
+    view.rerender(renderList(() => onEndReached()))
+    expect(onEndReached).toHaveBeenCalledTimes(1)
+
+    viewport.scrollTop = 0
+    fireEvent.scroll(viewport)
+    viewport.scrollTop = 700
+    fireEvent.scroll(viewport)
+    expect(onEndReached).toHaveBeenCalledTimes(2)
+  })
+
   it('limits each group to the default visible count and expands the group independently', () => {
     const Provider = ResourceList.Provider<TestItem>
     const items = Array.from({ length: 12 }, (_, index) => ({
@@ -2069,6 +2169,148 @@ describe('ResourceList', () => {
     expect(screen.getByRole('button', { name: 'Show more' })).toBeInTheDocument()
   })
 
+  it('loads the next remote page without applying the local group window', () => {
+    const Provider = ResourceList.Provider<TestItem>
+    const items = Array.from({ length: 5 }, (_, index) => ({
+      id: `remote-${index + 1}`,
+      name: `Remote ${index + 1}`,
+      kind: 'topic' as const,
+      updatedAt: index
+    }))
+    const remoteGroups = new ResourceListRemoteGroupService<TestItem>()
+    const registration = remoteGroups.register('remote')
+    const loadNext = vi.fn()
+    remoteGroups.update(registration, {
+      groupId: 'remote',
+      hasNext: true,
+      isLoading: false,
+      isRefreshing: false,
+      items,
+      loadNext,
+      retry: vi.fn()
+    })
+
+    render(
+      <Provider
+        items={items}
+        remoteGroups={remoteGroups}
+        defaultGroupVisibleCount={2}
+        groupBy={() => ({ id: 'remote', label: 'Remote group', count: 8 })}
+        groupShowMoreLabel="Show more">
+        <ResourceList.Frame>
+          <ResourceList.VirtualItems<TestItem>
+            renderItem={(item) => (
+              <ResourceList.Item item={item}>
+                <span>{item.name}</span>
+              </ResourceList.Item>
+            )}
+          />
+        </ResourceList.Frame>
+      </Provider>
+    )
+
+    expect(screen.getByText('Remote 5')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
+    expect(loadNext).toHaveBeenCalledOnce()
+  })
+
+  it('retries only the failed remote group', () => {
+    const Provider = ResourceList.Provider<TestItem>
+    const remoteGroups = new ResourceListRemoteGroupService<TestItem>()
+    const registration = remoteGroups.register('remote')
+    const retry = vi.fn()
+    remoteGroups.update(registration, {
+      error: new Error('Failed request'),
+      groupId: 'remote',
+      hasNext: false,
+      isLoading: false,
+      isRefreshing: false,
+      items: [],
+      loadNext: vi.fn(),
+      retry
+    })
+
+    render(
+      <Provider
+        items={[]}
+        remoteGroups={remoteGroups}
+        groupBy={() => ({ id: 'remote', label: 'Remote group' })}
+        groupSeeds={[{ id: 'remote', label: 'Remote group', count: 3 }]}
+        groupShowMoreLabel="Show more">
+        <ResourceList.Frame>
+          <ResourceList.VirtualItems<TestItem> renderItem={() => null} />
+        </ResourceList.Frame>
+      </Provider>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }))
+    expect(retry).toHaveBeenCalledOnce()
+  })
+
+  it('uses controlled remote query state without filtering the server result locally', () => {
+    const Provider = ResourceList.Provider<TestItem>
+    const allItems = Array.from({ length: 10 }, (_, index) => ({
+      id: `remote-${index + 1}`,
+      name: `Remote ${index + 1}`,
+      kind: 'topic' as const,
+      updatedAt: 10 - index
+    }))
+
+    function RemoteHarness() {
+      const [query, setQuery] = useState('does-not-match-loaded-items')
+
+      return (
+        <Provider
+          items={allItems.slice(0, 5)}
+          groupBy={() => ({ id: 'remote', label: 'Remote' })}
+          groupSeeds={[{ id: 'remote', label: 'Remote', count: 10 }]}
+          remoteSearch={{
+            query,
+            onQueryChange: setQuery
+          }}>
+          <ResourceList.Frame>
+            <Inspector />
+            <ResourceList.VirtualItems<TestItem>
+              renderItem={(item) => (
+                <ResourceList.Item item={item}>
+                  <span>{item.name}</span>
+                </ResourceList.Item>
+              )}
+            />
+          </ResourceList.Frame>
+        </Provider>
+      )
+    }
+
+    render(<RemoteHarness />)
+
+    expect(JSON.parse(screen.getByTestId('inspector').textContent ?? '{}')).toMatchObject({
+      query: 'does-not-match-loaded-items',
+      names: ['Remote 1', 'Remote 2', 'Remote 3', 'Remote 4', 'Remote 5']
+    })
+  })
+
+  it('preserves a remote query when the requested item already belongs to its result', () => {
+    const Provider = ResourceList.Provider<TestItem>
+    const onQueryChange = vi.fn()
+
+    render(
+      <Provider
+        items={[{ id: 'matching', name: 'Matching', kind: 'topic', updatedAt: 1 }]}
+        groupBy={() => ({ id: 'remote', label: 'Remote' })}
+        groupSeeds={[{ id: 'remote', label: 'Remote', count: 1 }]}
+        revealRequest={{ itemId: 'matching', requestId: 1, clearQuery: true }}
+        remoteSearch={{
+          query: 'match',
+          onQueryChange
+        }}>
+        <Inspector />
+      </Provider>
+    )
+
+    expect(onQueryChange).not.toHaveBeenCalled()
+    expect(JSON.parse(screen.getByTestId('inspector').textContent ?? '{}')).toMatchObject({ query: 'match' })
+  })
   it('toggles every group in a section from a menu item without collapsing the section', () => {
     const Provider = ResourceList.Provider<TestItem & { groupId: string }>
     const items = [

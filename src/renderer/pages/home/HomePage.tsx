@@ -23,7 +23,7 @@ import { usePersistCache } from '@renderer/data/hooks/useCache'
 import { useCommandHandler } from '@renderer/hooks/command'
 import { useAssistantTopicsSource } from '@renderer/hooks/resourceViewSources'
 import { useCurrentTabId, useIsActiveTab, useTabSelfVisuals } from '@renderer/hooks/tab'
-import { useAssistants } from '@renderer/hooks/useAssistant'
+import { useAssistantApiById, useAssistants } from '@renderer/hooks/useAssistant'
 import { toCreateAssistantDtoFromCatalogPreset } from '@renderer/hooks/useAssistantCatalogPresets'
 import { useClassicLayoutRightPaneOpen } from '@renderer/hooks/useClassicLayoutRightPaneOpen'
 import { useConversationCenterSurface } from '@renderer/hooks/useConversationCenterSurface'
@@ -73,22 +73,24 @@ const HomePage: FC = () => {
   const { t } = useTranslation()
   const [topicRevealRequest, setTopicRevealRequest] = useState<ResourceListRevealRequest>()
   const topicRevealRequestIdRef = useRef(0)
+  const ownerFallbackRequestIdRef = useRef(0)
   // Guards the classic-layout topic-create paths against re-entry: a rapid double-click would
   // otherwise read the same pre-refresh topic list twice and stack duplicate blank topics.
   const isCreatingTopicRef = useRef(false)
-  const ownerFallbackRequestIdRef = useRef(0)
   const [lastUsedAssistantId, setLastUsedAssistantId] = usePersistCache(LAST_USED_ASSISTANT_CACHE_KEY)
+  const [rightPaneAssistantScopeId, setRightPaneAssistantScopeId] = useState<string | null | undefined>(undefined)
   const [, setLastUsedTopicId] = usePersistCache('ui.chat.last_used_topic_id')
   const lastRecordedRecentTopicRef = useRef<string | undefined>(undefined)
   const [pendingLocateMessageId, setPendingLocateMessageId] = useState<string | undefined>()
   const [showSidebar, setShowSidebar] = usePreference('topic.tab.show')
   const [topicDisplayMode, setTopicDisplayMode] = usePreference('topic.tab.display_mode')
   const [panePosition, setPanePosition] = usePreference('topic.tab.position')
-  const isClassicTopicLayout = topicDisplayMode === 'assistant'
+  const isAssistantResourceLayout = topicDisplayMode === 'assistant'
   const [assistantPickerOpen, setAssistantPickerOpen] = useState(false)
 
   const routeSearch = parseChatRouteSearch(useSearch({ strict: false }) as Record<string, unknown>)
   const navigate = useNavigate()
+  const isActiveTab = useIsActiveTab()
   const routeTopicId = routeSearch.topicId
   const isMessageOnlyView = routeSearch.view === 'message' && !!routeTopicId
   const handleManualPaneOpen = useCallback(() => {
@@ -111,14 +113,15 @@ const HomePage: FC = () => {
     onManualPaneOpen: handleManualPaneOpen
   })
   const topicListPosition: ChatPanePosition =
-    !isWindowFrame && isClassicTopicLayout && panePosition === 'right' ? 'right' : 'left'
+    !isWindowFrame && isAssistantResourceLayout && panePosition === 'right' ? 'right' : 'left'
+  // Classic-layout right-pane open state, cached on the assistant surface's own key.
   const [topicPaneOpen, setTopicPaneOpen] = useClassicLayoutRightPaneOpen('chat', {
-    enabled: isClassicTopicLayout,
+    enabled: isAssistantResourceLayout,
     defaultOpen: !isWindowFrame && panePosition === 'right'
   })
-  // Shared full-topics list source plus exact latest/reusable lookups.
-  const assistantTopicsSource = useAssistantTopicsSource()
-  const { topics: allTopics, loadLatestTopic, reuseOrCreateTopic } = assistantTopicsSource
+  // Shared topic facts plus exact derived lookups for rails, restore, and empty-topic reuse.
+  const assistantTopicsSource = useAssistantTopicsSource({ enabled: isActiveTab && !isMessageOnlyView })
+  const { stats: topicStats, loadLatestTopic, reuseOrCreateTopic } = assistantTopicsSource
   const { topic: routeApiTopic, isLoading: isRouteTopicLoading } = useTopicById(
     isMessageOnlyView ? routeTopicId : undefined
   )
@@ -231,6 +234,20 @@ const HomePage: FC = () => {
   const visibleTopic = isMessageOnlyView
     ? routeTopic
     : (activeTopic ?? (isActiveTopicLoading ? lastVisibleTopicRef.current : undefined) ?? undefined)
+  const visibleTopicId = visibleTopic?.id
+  const visibleTopicAssistantId = visibleTopic?.assistantId
+  const visibleTopicAssistantScopeId =
+    visibleTopicAssistantId && (!isAssistantListResolved || assistantIdSet.has(visibleTopicAssistantId))
+      ? visibleTopicAssistantId
+      : null
+  const activeTopicSelectionRef = useRef<Topic | undefined>(visibleTopic)
+  useEffect(() => {
+    activeTopicSelectionRef.current = visibleTopic
+  }, [visibleTopic])
+  useEffect(() => {
+    if (!visibleTopicId) return
+    setRightPaneAssistantScopeId(visibleTopicAssistantScopeId)
+  }, [visibleTopicAssistantScopeId, visibleTopicId])
   const resourceConversationKey = useMemo(() => {
     if (visibleTopic?.id) return `topic:${visibleTopic.id}`
     return 'empty'
@@ -267,7 +284,6 @@ const HomePage: FC = () => {
   // own HomePage. `currentTabId` is *this* tab; `useIsActiveTab` answers "am I the
   // globally-focused tab".
   const currentTabId = useCurrentTabId()
-  const isActiveTab = useIsActiveTab()
 
   const clearTopicRevealRequestAfterPaint = useCallback((requestId: number) => {
     const clear = () => {
@@ -317,18 +333,26 @@ const HomePage: FC = () => {
 
   // Label this tab with its assistant emoji + topic name so multiple chat tabs
   // are distinguishable in the tab bar (every tab labels itself — not gated on active).
-  const visibleAssistantId = visibleTopic?.assistantId
-  const visibleAssistant = assistants.find((assistant) => assistant.id === visibleAssistantId)
-  // Start the managed model query before assistant details resolve; Chat shares the same SWR request.
-  useModelById(visibleAssistant?.modelId)
+  const activeResourceAssistantId =
+    isAssistantResourceLayout && panePosition === 'right' && rightPaneAssistantScopeId !== undefined
+      ? rightPaneAssistantScopeId
+      : visibleTopicAssistantScopeId
+  const { assistant: visibleAssistant } = useAssistantApiById(activeResourceAssistantId ?? undefined)
+  const visibleAssistantFromList = assistants.find((assistant) => assistant.id === activeResourceAssistantId)
+  // Start the managed model query from the list hint before assistant details resolve; Chat shares the request.
+  useModelById(visibleAssistantFromList?.modelId ?? visibleAssistant?.modelId)
+  const topicCountByAssistantId = useMemo(
+    () => new Map((topicStats?.byAssistant ?? []).map(({ assistantId, count }) => [assistantId, count])),
+    [topicStats?.byAssistant]
+  )
   const topicResourcePaneCount = useMemo<ResourcePaneCountButtonProps | undefined>(() => {
-    if (!isClassicTopicLayout || topicListPosition !== 'right' || !visibleAssistantId) return undefined
+    if (!isAssistantResourceLayout || topicListPosition !== 'right' || !activeResourceAssistantId) return undefined
 
     return {
       label: t('chat.topics.title'),
-      count: allTopics.filter((topic) => topic.assistantId === visibleAssistantId).length
+      count: topicCountByAssistantId.get(activeResourceAssistantId) ?? 0
     }
-  }, [allTopics, isClassicTopicLayout, topicListPosition, t, visibleAssistantId])
+  }, [activeResourceAssistantId, isAssistantResourceLayout, t, topicCountByAssistantId, topicListPosition])
   // While the bound topic is still loading (or the visible entity intentionally lags behind a
   // selection), keep the tab's stored title/icon instead of stamping a stale or generic one.
   const targetTopicId = isMessageOnlyView ? routeTopicId : (activeTopicId ?? undefined)
@@ -359,11 +383,38 @@ const HomePage: FC = () => {
 
   const setActiveTopicAndCloseResourceView = useCallback(
     (topic: Topic) => {
+      activeTopicSelectionRef.current = topic
       closeSurface()
+      setRightPaneAssistantScopeId(
+        topic.assistantId && (!isAssistantListResolved || assistantIdSet.has(topic.assistantId))
+          ? topic.assistantId
+          : null
+      )
       setActiveTopic(topic)
       return true
     },
-    [closeSurface, setActiveTopic]
+    [assistantIdSet, closeSurface, isAssistantListResolved, setActiveTopic]
+  )
+  const clearActiveTopicAfterReplacementFailure = useCallback(() => {
+    activeTopicSelectionRef.current = undefined
+    closeSurface()
+    setPendingLocateMessageId(undefined)
+    setTopicRevealRequest(undefined)
+    reenterChatRoute()
+  }, [closeSurface, reenterChatRoute])
+  const handleResourceTopicSelect = useCallback(
+    (topic: Topic) => {
+      if (!setActiveTopicAndCloseResourceView(topic)) return false
+      topicRevealRequestIdRef.current += 1
+      setTopicRevealRequest({
+        clearFilters: true,
+        clearQuery: true,
+        itemId: topic.id,
+        requestId: topicRevealRequestIdRef.current
+      })
+      return true
+    },
+    [setActiveTopicAndCloseResourceView]
   )
 
   const resolveAssistantIdForSelection = useCallback(
@@ -485,6 +536,7 @@ const HomePage: FC = () => {
       if (!created && payload?.excludeReuseTopicId) {
         reenterChatRoute()
       }
+      return created
     },
     [createAndActivateEmptyTopic, reenterChatRoute]
   )
@@ -499,27 +551,32 @@ const HomePage: FC = () => {
   // nothing means the user really has no topic — the page shows its empty state and they pick
   // "new topic". (AgentPage keeps its create-on-entry because sessions have no seeder.)
 
-  // Classic-layout reset after deleting the active assistant: select the latest
-  // remaining topic (across other assistants). If nothing remains, create a
-  // real empty topic with another available assistant.
+  // After deleting the active assistant, preserve main's global-latest fallback
+  // while proving it through the exact derived query instead of a fully-loaded list.
   const handleActiveAssistantDeleted = useCallback(
     async (deletedAssistantId: string) => {
       const requestId = ++ownerFallbackRequestIdRef.current
+      const isCurrent = () =>
+        ownerFallbackRequestIdRef.current === requestId &&
+        activeTopicSelectionRef.current?.assistantId === deletedAssistantId
+
+      setRightPaneAssistantScopeId(undefined)
       if (lastUsedAssistantId === deletedAssistantId) {
         setLastUsedAssistantId(null)
       }
+
       try {
         const nextTopic = await loadLatestTopic()
-        if (requestId !== ownerFallbackRequestIdRef.current) return
+        if (!isCurrent()) return
         if (nextTopic) {
           setActiveTopicAndCloseResourceView(mapApiTopicToRendererTopic(nextTopic))
           return
         }
         const created = await resolveEmptyTopic(undefined, { excludedAssistantIds: [deletedAssistantId] })
-        if (requestId !== ownerFallbackRequestIdRef.current) return
+        if (!isCurrent()) return
         setActiveTopicAndCloseResourceView(created)
       } catch (err) {
-        if (requestId !== ownerFallbackRequestIdRef.current) return
+        if (!isCurrent()) return
         logger.error('Failed to settle chat after deleting active assistant', err as Error, { deletedAssistantId })
         toast.error(formatErrorMessageWithPrefix(err, t('common.error')))
         reenterChatRoute()
@@ -668,7 +725,9 @@ const HomePage: FC = () => {
         const activeAssistantGroupId = visibleTopic ? getTopicAssistantDisplayGroupId(visibleTopic) : undefined
         const collapsedAssistantGroupIds = Array.from(
           new Set(
-            allTopics.map(getTopicAssistantDisplayGroupId).filter((groupId) => groupId !== activeAssistantGroupId)
+            (topicStats?.byAssistant ?? [])
+              .map(({ assistantId }) => getTopicAssistantDisplayGroupId({ assistantId }))
+              .filter((groupId) => groupId !== activeAssistantGroupId)
           )
         )
         cacheService.setPersist('ui.topic.expansion.assistant', collapsedAssistantGroupIds)
@@ -677,7 +736,7 @@ const HomePage: FC = () => {
       setTopicPaneOpen(position === 'right', { force: true })
       setShellPaneOpen(true)
     },
-    [allTopics, setPanePosition, setShellPaneOpen, setTopicDisplayMode, setTopicPaneOpen, visibleTopic]
+    [setPanePosition, setShellPaneOpen, setTopicDisplayMode, setTopicPaneOpen, topicStats?.byAssistant, visibleTopic]
   )
   // Message-only (detached) view has no rail: resolve its single target topic and show its own
   // loading / not-found status. The normal view falls through to the loading shell below (which keeps
@@ -698,9 +757,9 @@ const HomePage: FC = () => {
 
   // Classic layout = entity rail + right topic panel; modern layout = one left navigation panel (HomeTabs).
   const pane =
-    isClassicTopicLayout && topicListPosition === 'right' ? (
+    isAssistantResourceLayout && topicListPosition === 'right' ? (
       <AssistantResourceList
-        activeAssistantId={visibleAssistantId ?? null}
+        activeAssistantId={activeResourceAssistantId}
         dataEnabled={shellPaneOpen}
         assistantTopicsSource={assistantTopicsSource}
         onAddAssistant={() => {
@@ -708,7 +767,7 @@ const HomePage: FC = () => {
         }}
         historyRecordsActive={historyRecordsActive}
         onOpenHistoryRecords={isWindowFrame ? undefined : openHistoryRecords}
-        onSelectTopic={setActiveTopicAndCloseResourceView}
+        onSelectTopic={handleResourceTopicSelect}
         onCreateTopicAfterClear={(assistantId) => createAndActivateFreshTopic({ assistantId })}
         onSelectedAssistantClick={() => {
           closeSurface()
@@ -730,7 +789,8 @@ const HomePage: FC = () => {
           setAssistantPickerOpen(true)
         }}
         setActiveTopic={setActiveTopicAndCloseResourceView}
-        onCreateTopicAfterClear={isMessageOnlyView ? undefined : createAndActivateFreshTopic}
+        onClearActiveTopic={clearActiveTopicAfterReplacementFailure}
+        onCreateTopicAfterClear={createAndActivateFreshTopic}
         onNewTopic={isMessageOnlyView ? undefined : handleCreateEmptyTopic}
         historyRecordsActive={historyRecordsActive}
         onOpenHistoryRecords={isWindowFrame ? undefined : openHistoryRecords}
@@ -745,7 +805,7 @@ const HomePage: FC = () => {
   // provider owns the RightPanel for both views so the rail and the right panel share its open/maximize
   // state. New (sidebar) view passes a null config, leaving the pane as branch/trace only.
   const resourcePane: ResourcePaneConfig | null =
-    isClassicTopicLayout && topicListPosition === 'right'
+    isAssistantResourceLayout && topicListPosition === 'right'
       ? {
           label: t('chat.topics.title'),
           node: (
@@ -754,9 +814,10 @@ const HomePage: FC = () => {
               dataEnabled={topicPaneOpen}
               presentation="right-panel"
               activeTopic={visibleTopic}
-              assistantIdFilter={visibleAssistantId ?? null}
+              assistantIdFilter={activeResourceAssistantId}
               setActiveTopic={setActiveTopicAndCloseResourceView}
-              onCreateTopicAfterClear={isMessageOnlyView ? undefined : createAndActivateFreshTopic}
+              onClearActiveTopic={clearActiveTopicAfterReplacementFailure}
+              onCreateTopicAfterClear={createAndActivateFreshTopic}
               onNewTopic={isMessageOnlyView ? undefined : handleCreateEmptyTopic}
               onSetPanePosition={setTopicListPosition}
               panePosition="right"
@@ -765,7 +826,7 @@ const HomePage: FC = () => {
           )
         }
       : null
-  const assistantPickerDialog = isClassicTopicLayout ? (
+  const assistantPickerDialog = isAssistantResourceLayout ? (
     <AssistantConversationPickerDialog
       open={assistantPickerOpen}
       onOpenChange={setAssistantPickerOpen}
@@ -788,7 +849,7 @@ const HomePage: FC = () => {
       traceId={visibleTopic?.traceId}
       present={!centerSurface}
       defaultOpen={topicPaneOpen}
-      onOpenChange={isClassicTopicLayout ? setTopicPaneOpen : undefined}
+      onOpenChange={isAssistantResourceLayout ? setTopicPaneOpen : undefined}
       userOpenIntentSeq={topicPaneUserOpenIntentSeq}
       revealRequest={topicRevealRequest}>
       <Container id="home-page">
@@ -803,8 +864,8 @@ const HomePage: FC = () => {
             onPaneCollapse={() => setShellPaneOpenManually(false)}
             onPaneAutoCollapseChange={handlePaneAutoCollapseChange}
             paneManualToggle={paneManualToggle}
-            onNewTopic={isMessageOnlyView ? undefined : handleCreateEmptyTopic}
-            onCreateEmptyTopic={isMessageOnlyView ? undefined : handleCreateEmptyTopic}
+            onNewTopic={isMessageOnlyView ? undefined : (payload) => void handleCreateEmptyTopic(payload)}
+            onCreateEmptyTopic={isMessageOnlyView ? undefined : (payload) => void handleCreateEmptyTopic(payload)}
             showResourceListControls={!isMessageOnlyView}
             sidebarOpen={shellPaneOpen}
             onSidebarToggle={toggleShellPane}

@@ -1,4 +1,9 @@
 import type { CommandContextMenuExtraItem } from '@renderer/components/command'
+import type {
+  ResourceListGroup,
+  ResourceListGroupReorderPayload,
+  ResourceListItemReorderPayload
+} from '@renderer/utils/chat/resourceListBase'
 import { createContext, type ReactNode, use, useCallback, useSyncExternalStore } from 'react'
 
 import type {
@@ -20,12 +25,6 @@ export type ResourceListRevealRequest = {
   clearQuery?: boolean
   itemId: string
   requestId: number
-}
-
-export type ResourceListGroup = {
-  id: string
-  label: string
-  count?: number
 }
 
 export type ResourceListSection = {
@@ -72,28 +71,13 @@ export type ResourceListDragCapabilities = {
   itemCrossGroup?: boolean
 }
 
-export type ResourceListItemReorderPayload = {
-  type: 'item'
-  activeId: string
-  overId: string
-  position: 'before' | 'after'
-  overType: 'group' | 'item'
-  sourceGroupId: string
-  targetGroupId: string
-  sourceIndex: number
-  targetIndex: number
-}
-
-export type ResourceListGroupReorderPayload = {
-  type: 'group'
-  activeGroupId: string
-  overGroupId: string
-  overType: 'group' | 'item'
-  sourceIndex: number
-  targetIndex: number
-}
-
 export type ResourceListReorderPayload = ResourceListItemReorderPayload | ResourceListGroupReorderPayload
+
+export type {
+  ResourceListGroup,
+  ResourceListGroupReorderPayload,
+  ResourceListItemReorderPayload
+} from '@renderer/utils/chat/resourceListBase'
 
 export type ResourceListVariantContext = {
   variant: 'session' | 'topic' | 'agent' | 'assistant' | 'history' | 'resource'
@@ -126,6 +110,7 @@ export type ResourceListActionMap = {
   openContextMenu: (id: string) => void
   selectGroupHeaderItem: (id: string) => void
   showMoreInGroup: (groupId: string) => void
+  retryGroup: (groupId: string) => void
   collapseGroupItems: (groupId: string) => void
   expandGroups: (groupIds: readonly string[]) => void
   collapseGroups: (groupIds: readonly string[]) => void
@@ -148,8 +133,10 @@ export type ResourceListMeta<T extends ResourceListItemBase> = {
   getGroupHeaderClassName?: (group: ResourceListGroup) => string | undefined
   getGroupHeaderTooltip?: (group: ResourceListGroup) => string | undefined
   getGroupHeaderClickBehavior: (group: ResourceListGroup) => ResourceListGroupHeaderClickBehavior
+  getGroupHeaderSelected?: (group: ResourceListGroup) => boolean
+  onGroupHeaderActivate?: (group: ResourceListGroup) => boolean | void | Promise<boolean | void>
   getGroupHeaderKind?: (group: ResourceListGroup) => ResourceListGroupHeaderKind
-  onEmptyGroupHeaderClick?: (group: ResourceListGroup) => boolean | void
+  onEmptyGroupHeaderClick?: (group: ResourceListGroup) => boolean | void | Promise<boolean | void>
   sortOptions: ResourceListSortOption<T>[]
   filterOptions: ResourceListFilterOption<T>[]
   estimateItemSize: (index: number) => number
@@ -198,6 +185,8 @@ export type ResourceListViewGroup<T extends ResourceListItemBase> = {
   hasMore: boolean
   canCollapseToDefault: boolean
   collapsed: boolean
+  hasError: boolean
+  isLoading: boolean
 }
 
 export type ResourceListViewSection<T extends ResourceListItemBase> = {

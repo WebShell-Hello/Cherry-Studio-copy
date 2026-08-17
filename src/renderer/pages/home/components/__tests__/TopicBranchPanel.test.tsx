@@ -15,13 +15,15 @@ const mocks = vi.hoisted(() => ({
   eventEmit: vi.fn(),
   useDataChange: vi.fn(),
   useQuery: vi.fn(),
-  useMutation: vi.fn()
+  useMutation: vi.fn(),
+  invalidateCache: vi.fn()
 }))
 
 vi.mock('@data/hooks/useDataApi', () => ({
   useDataChange: mocks.useDataChange,
   useMutation: mocks.useMutation,
-  useQuery: mocks.useQuery
+  useQuery: mocks.useQuery,
+  useInvalidateCache: () => mocks.invalidateCache
 }))
 
 vi.mock('@data/DataApiService', () => ({

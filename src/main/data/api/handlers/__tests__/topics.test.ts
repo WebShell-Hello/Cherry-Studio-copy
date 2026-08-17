@@ -14,6 +14,7 @@ const {
   reorderMock,
   reuseOrCreatePlaceholderMock,
   setActiveNodeMock,
+  statsMock,
   updateMock
 } = vi.hoisted(() => ({
   createMock: vi.fn(),
@@ -29,6 +30,7 @@ const {
   reorderMock: vi.fn(),
   reuseOrCreatePlaceholderMock: vi.fn(),
   setActiveNodeMock: vi.fn(),
+  statsMock: vi.fn(),
   updateMock: vi.fn()
 }))
 
@@ -47,6 +49,7 @@ vi.mock('@data/services/TopicService', () => ({
     reorderBatch: reorderBatchMock,
     reuseOrCreatePlaceholder: reuseOrCreatePlaceholderMock,
     setActiveNode: setActiveNodeMock,
+    stats: statsMock,
     update: updateMock
   }
 }))
@@ -59,6 +62,16 @@ describe('topicHandlers', () => {
   })
 
   describe('/topics', () => {
+    it('requires and forwards an explicit list stream', async () => {
+      const response = { items: [], nextCursor: undefined }
+      listByCursorMock.mockReturnValueOnce(response)
+
+      await expect(topicHandlers['/topics'].GET({ query: { pinned: false, limit: '10' } } as never)).resolves.toBe(
+        response
+      )
+      expect(listByCursorMock).toHaveBeenCalledWith({ pinned: false, limit: 10 })
+    })
+
     it('delegates selected topic delete to TopicService', async () => {
       const result = { deletedIds: ['topic-a', 'topic-b'], deletedCount: 2 }
       deleteByIdsMock.mockResolvedValueOnce(result)
@@ -103,6 +116,15 @@ describe('topicHandlers', () => {
       getLatestActiveMock.mockReturnValueOnce(topic)
 
       await expect(topicHandlers['/topics/latest'].GET({} as never)).resolves.toEqual({ topic })
+      expect(getLatestActiveMock).toHaveBeenCalledWith({})
+    })
+
+    it('forwards an owner scope', async () => {
+      getLatestActiveMock.mockReturnValueOnce(null)
+
+      await topicHandlers['/topics/latest'].GET({ query: { assistantId: 'unlinked' } } as never)
+
+      expect(getLatestActiveMock).toHaveBeenCalledWith({ assistantId: 'unlinked' })
     })
 
     it('returns { topic: null } when the library is empty', async () => {
@@ -127,6 +149,19 @@ describe('topicHandlers', () => {
         assistantId: null,
         excludeTopicId: 'topic-deleted'
       })
+    })
+  })
+
+  describe('/topics/stats', () => {
+    it('parses record filters and delegates to TopicService', async () => {
+      const result = { total: 2, pinnedCount: 1, byAssistant: [] }
+      statsMock.mockReturnValueOnce(result)
+
+      await expect(
+        topicHandlers['/topics/stats'].GET({ query: { assistantId: 'unlinked', q: ' needle ' } } as never)
+      ).resolves.toBe(result)
+
+      expect(statsMock).toHaveBeenCalledWith({ assistantId: 'unlinked', q: ' needle ' })
     })
   })
 
@@ -183,6 +218,23 @@ describe('topicHandlers', () => {
       expect(duplicateMock).toHaveBeenCalledWith('source-topic', {
         nodeId: 'source-node',
         name: 'Source (Copy)'
+      })
+    })
+  })
+
+  describe('/topics/:id/move', () => {
+    it('delegates the parsed owner and order as one service operation', async () => {
+      const assistantId = '22222222-2222-4222-8222-222222222222'
+
+      await expect(
+        topicHandlers['/topics/:id/move'].POST({
+          params: { id: 'topic-1' },
+          body: { assistantId, order: { after: 'topic-2' } }
+        } as never)
+      ).resolves.toBeUndefined()
+      expect(moveMock).toHaveBeenCalledWith('topic-1', {
+        assistantId,
+        order: { after: 'topic-2' }
       })
     })
   })

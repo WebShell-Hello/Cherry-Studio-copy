@@ -33,6 +33,11 @@ import {
   type ResourceListViewSection
 } from './ResourceListContext'
 import { RESOURCE_LIST_DEFAULT_ROW_LAYOUT } from './resourceListLayout'
+import {
+  type ResourceListRemoteGroupService,
+  type ResourceListRemoteGroupSnapshot,
+  useResourceListRemoteGroupSnapshots
+} from './ResourceListRemoteGroups'
 import { ResourceListUiService } from './ResourceListUiService'
 
 const EMPTY_SORT_OPTIONS: ResourceListSortOption<ResourceListItemBase>[] = []
@@ -65,6 +70,7 @@ type BuildResourceListGroupsOptions<T extends ResourceListItemBase> = {
   groupSeeds?: readonly ResourceListGroup[]
   groupVisibleCounts: Record<string, number>
   items: readonly T[]
+  remoteGroupById?: ReadonlyMap<string, ResourceListRemoteGroupSnapshot<T>>
 }
 
 type BuildResourceListSectionsOptions<T extends ResourceListItemBase> = BuildResourceListGroupsOptions<T> & {
@@ -137,7 +143,8 @@ function buildResourceListGroups<T extends ResourceListItemBase>({
   groupBy,
   groupSeeds = EMPTY_GROUP_SEEDS,
   groupVisibleCounts,
-  items
+  items,
+  remoteGroupById
 }: BuildResourceListGroupsOptions<T>): ResourceListViewGroup<T>[] {
   const collapsedIdSet = new Set(collapsedIds)
 
@@ -152,7 +159,9 @@ function buildResourceListGroups<T extends ResourceListItemBase>({
         visibleCount: items.length,
         hasMore: false,
         canCollapseToDefault: false,
-        collapsed: false
+        collapsed: false,
+        hasError: false,
+        isLoading: false
       }
     ]
   }
@@ -173,8 +182,23 @@ function buildResourceListGroups<T extends ResourceListItemBase>({
   }
 
   return [...groups.values()].map(({ group, items }) => {
-    const totalCount = items.length
+    const remoteGroup = remoteGroupById?.get(group.id)
+    const totalCount = remoteGroup ? (group.count ?? items.length) : items.length
     const collapsed = Boolean(group.label) && collapsedIdSet.has(group.id)
+    if (remoteGroup) {
+      return {
+        group: { ...group, count: group.count ?? totalCount },
+        allItems: items,
+        items: collapsed ? [] : items,
+        totalCount,
+        visibleCount: collapsed ? 0 : items.length,
+        hasMore: !collapsed && remoteGroup.hasNext,
+        canCollapseToDefault: false,
+        collapsed,
+        hasError: !collapsed && Boolean(remoteGroup.error),
+        isLoading: !collapsed && (remoteGroup.isLoading || remoteGroup.isRefreshing)
+      }
+    }
     const configuredVisibleCount = groupVisibleCounts[group.id] ?? defaultGroupVisibleCount
     const visibleCount = Math.min(configuredVisibleCount, totalCount)
     const hasMore = !collapsed && visibleCount < totalCount
@@ -188,7 +212,9 @@ function buildResourceListGroups<T extends ResourceListItemBase>({
       visibleCount: collapsed ? 0 : visibleCount,
       hasMore,
       canCollapseToDefault,
-      collapsed
+      collapsed,
+      hasError: false,
+      isLoading: false
     }
   })
 }
@@ -200,6 +226,7 @@ function buildResourceListSections<T extends ResourceListItemBase>({
   groupSeeds = EMPTY_GROUP_SEEDS,
   groupVisibleCounts,
   items,
+  remoteGroupById,
   sectionBy
 }: BuildResourceListSectionsOptions<T>): ResourceListViewSection<T>[] {
   if (!sectionBy) return []
@@ -240,7 +267,8 @@ function buildResourceListSections<T extends ResourceListItemBase>({
       groupBy,
       groupSeeds,
       groupVisibleCounts,
-      items
+      items,
+      remoteGroupById
     })
     const visibleGroups = collapsed
       ? groups.map((group) => ({
@@ -248,15 +276,18 @@ function buildResourceListSections<T extends ResourceListItemBase>({
           items: [],
           visibleCount: 0,
           hasMore: false,
-          canCollapseToDefault: false
+          canCollapseToDefault: false,
+          hasError: false,
+          isLoading: false
         }))
       : groups
 
+    const totalCount = groups.reduce((count, group) => count + group.totalCount, 0)
     return {
-      section: { ...section, count: section.count ?? items.length },
+      section: { ...section, count: section.count ?? totalCount },
       groups: visibleGroups,
       allItems: items,
-      totalCount: items.length,
+      totalCount,
       collapsed
     }
   })
@@ -273,7 +304,9 @@ function buildSectionStateGroups<T extends ResourceListItemBase>(
     visibleCount: section.collapsed ? 0 : section.groups.reduce((count, group) => count + group.visibleCount, 0),
     hasMore: false,
     canCollapseToDefault: false,
-    collapsed: section.collapsed
+    collapsed: section.collapsed,
+    hasError: false,
+    isLoading: false
   }))
 }
 
@@ -308,6 +341,12 @@ function findResourceListRevealTarget<T extends ResourceListItemBase>({
 export type ResourceListProviderProps<T extends ResourceListItemBase> = {
   items: readonly T[]
   children: ReactNode
+  remoteGroups?: ResourceListRemoteGroupService<T>
+  /** Uses caller-owned server-side search instead of filtering the loaded array locally. */
+  remoteSearch?: {
+    query: string
+    onQueryChange: (query: string) => void
+  }
   variant?: ResourceListVariantContext['variant']
   status?: ResourceListStatus
   selectedId?: string | null
@@ -328,6 +367,7 @@ export type ResourceListProviderProps<T extends ResourceListItemBase> = {
   getGroupHeaderClassName?: ResourceListMeta<T>['getGroupHeaderClassName']
   getGroupHeaderTooltip?: ResourceListMeta<T>['getGroupHeaderTooltip']
   groupHeaderClickBehavior?: ResourceListGroupHeaderClickBehaviorResolver
+  getGroupHeaderSelected?: ResourceListMeta<T>['getGroupHeaderSelected']
   getGroupHeaderKind?: (group: ResourceListGroup) => ResourceListGroupHeaderKind
   collapsedState?: readonly string[]
   revealRequest?: ResourceListRevealRequest
@@ -368,7 +408,8 @@ export type ResourceListProviderProps<T extends ResourceListItemBase> = {
   onSelectItem?: (id: string) => void
   onRenameItem?: (id: string, name: string) => void
   onGroupHeaderSelectItem?: (id: string) => void
-  onEmptyGroupHeaderClick?: (group: ResourceListGroup) => boolean | void
+  onGroupHeaderActivate?: ResourceListMeta<T>['onGroupHeaderActivate']
+  onEmptyGroupHeaderClick?: (group: ResourceListGroup) => boolean | void | Promise<boolean | void>
   onOpenContextMenu?: (id: string) => void
   onReorder?: (payload: ResourceListReorderPayload) => void
   onCollapsedStateChange?: (collapsedIds: string[]) => void
@@ -516,6 +557,8 @@ function reducer(state: ResourceListProviderState, action: ProviderAction): Reso
 export function ResourceListProvider<T extends ResourceListItemBase>({
   items,
   children,
+  remoteSearch,
+  remoteGroups,
   variant = 'resource',
   status = 'idle',
   selectedId: selectedIdProp,
@@ -536,6 +579,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
   getGroupHeaderClassName,
   getGroupHeaderTooltip,
   groupHeaderClickBehavior = 'toggle',
+  getGroupHeaderSelected,
   getGroupHeaderKind,
   collapsedState,
   revealRequest,
@@ -552,6 +596,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
   onSelectItem,
   onRenameItem,
   onGroupHeaderSelectItem,
+  onGroupHeaderActivate,
   onEmptyGroupHeaderClick,
   onOpenContextMenu,
   onReorder,
@@ -572,9 +617,17 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
 
   const filterById = useMemo(() => new Map(filterOptions.map((option) => [option.id, option])), [filterOptions])
   const sortById = useMemo(() => new Map(sortOptions.map((option) => [option.id, option])), [sortOptions])
+  const effectiveQuery = remoteSearch?.query ?? state.query
+  const effectiveFilters = state.filters
+  const effectiveSort = state.sort
   const isControlled = collapsedState !== undefined
   const effectiveCollapsedIds = normalizeCollapsedIds(collapsedState ?? state.collapsedGroups)
   const effectiveSelectedId = selectedIdProp !== undefined ? selectedIdProp : state.selectedId
+  const remoteGroupSnapshots = useResourceListRemoteGroupSnapshots<T>(remoteGroups)
+  const remoteGroupById = useMemo(
+    () => new Map(remoteGroupSnapshots.map((group) => [group.groupId, group] as const)),
+    [remoteGroupSnapshots]
+  )
   const isSelectedControlled = selectedIdProp !== undefined
   const handledRevealRequestRef = useRef<string | null>(null)
   const collapsedStateRef = useRef<readonly string[]>([])
@@ -601,17 +654,16 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
 
     const requestKey = `${revealRequest.requestId}:${revealRequest.itemId}`
     if (handledRevealRequestRef.current === requestKey) return
-
-    const query = revealRequest.clearQuery ? '' : state.query
-    const filters = revealRequest.clearFilters ? [] : state.filters
+    const query = revealRequest.clearQuery ? '' : effectiveQuery
+    const filters = revealRequest.clearFilters ? [] : effectiveFilters
     const revealItems = deriveResourceListItems({
       filterById,
       filters,
       getItemLabel,
       items,
-      query,
+      query: remoteSearch ? '' : query,
       sortById,
-      sortId: state.sort
+      sortId: effectiveSort
     })
     const revealTarget = findResourceListRevealTarget({
       defaultGroupVisibleCount,
@@ -622,48 +674,55 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       items: revealItems,
       sectionBy
     })
-    if (!revealTarget) return
-    const revealGroupIds = [revealTarget.targetGroupId].filter(
-      (groupId): groupId is string => typeof groupId === 'string'
-    )
-    const revealSectionIds = [revealTarget.targetSectionId].filter(
-      (sectionId): sectionId is string => typeof sectionId === 'string'
-    )
-    const revealIds = [...revealGroupIds, ...revealSectionIds]
+    const applyRevealTarget = (
+      target: { groupId?: string | null; sectionId?: string | null },
+      visibleCount?: number
+    ) => {
+      const revealIds = [target.groupId, target.sectionId].filter((id): id is string => typeof id === 'string')
 
-    if (isControlled && revealIds.some((id) => effectiveCollapsedIds.includes(id))) {
-      const nextCollapsedIds = effectiveCollapsedIds.filter((id) => !revealIds.includes(id))
-      collapsedStateRef.current = nextCollapsedIds
-      onCollapsedStateChange?.(nextCollapsedIds)
+      if (isControlled && revealIds.some((id) => collapsedStateRef.current.includes(id))) {
+        const nextCollapsedIds = collapsedStateRef.current.filter((id) => !revealIds.includes(id))
+        collapsedStateRef.current = nextCollapsedIds
+        onCollapsedStateChange?.(nextCollapsedIds)
+      }
+      handledRevealRequestRef.current = requestKey
+
+      dispatch({
+        type: 'revealItem',
+        clearFilters: revealRequest.clearFilters,
+        // A loaded remote item already belongs to the controlled query.
+        clearQuery: remoteSearch ? false : revealRequest.clearQuery,
+        groupIds: revealIds,
+        itemId: revealRequest.itemId,
+        requestId: revealRequest.requestId,
+        visibleCount
+      })
     }
 
-    handledRevealRequestRef.current = requestKey
-    dispatch({
-      type: 'revealItem',
-      clearFilters: revealRequest.clearFilters,
-      clearQuery: revealRequest.clearQuery,
-      groupIds: [...revealGroupIds, ...revealSectionIds],
-      itemId: revealRequest.itemId,
-      requestId: revealRequest.requestId,
-      visibleCount: revealTarget.visibleCount
-    })
+    if (revealTarget) {
+      applyRevealTarget(
+        { groupId: revealTarget.targetGroupId, sectionId: revealTarget.targetSectionId },
+        revealTarget.visibleCount
+      )
+    }
   }, [
-    isControlled,
     effectiveCollapsedIds,
+    effectiveFilters,
+    effectiveQuery,
+    effectiveSort,
     filterById,
     defaultGroupVisibleCount,
     getItemId,
     getItemLabel,
     groupBy,
+    isControlled,
     items,
     onCollapsedStateChange,
+    remoteSearch,
     revealRequest,
     sectionBy,
-    sortById,
-    state.filters,
     state.groupVisibleCounts,
-    state.query,
-    state.sort
+    sortById
   ])
 
   useEffect(() => {
@@ -682,14 +741,14 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
   const viewItems = useMemo(() => {
     return deriveResourceListItems({
       filterById,
-      filters: state.filters,
+      filters: effectiveFilters,
       getItemLabel,
       items,
-      query: state.query,
+      query: remoteSearch ? '' : effectiveQuery,
       sortById,
-      sortId: state.sort
+      sortId: effectiveSort
     })
-  }, [filterById, getItemLabel, items, sortById, state.filters, state.query, state.sort])
+  }, [effectiveFilters, effectiveQuery, effectiveSort, filterById, getItemLabel, items, remoteSearch, sortById])
 
   const viewSections = useMemo(() => {
     return buildResourceListSections({
@@ -699,6 +758,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       groupSeeds,
       groupVisibleCounts: state.groupVisibleCounts,
       items: viewItems,
+      remoteGroupById,
       sectionBy
     })
   }, [
@@ -706,6 +766,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
     effectiveCollapsedIds,
     groupBy,
     groupSeeds,
+    remoteGroupById,
     sectionBy,
     state.groupVisibleCounts,
     viewItems
@@ -720,12 +781,14 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       groupBy,
       groupSeeds: seedGroups,
       groupVisibleCounts: state.groupVisibleCounts,
-      items: viewItems
+      items: viewItems,
+      remoteGroupById
     })
   }, [
     defaultGroupVisibleCount,
     effectiveCollapsedIds,
     groupBy,
+    remoteGroupById,
     sectionBy,
     seedGroups,
     state.groupVisibleCounts,
@@ -780,9 +843,24 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
     [onCollapsedStateChange]
   )
 
+  const selectGroupHeaderItem = useCallback(
+    (id: string) => {
+      if (!isSelectedControlled) {
+        uiStore.setSelectedId(id)
+        dispatch({ type: 'selectItem', id })
+      }
+      const handleSelect = onGroupHeaderSelectItem ?? onSelectItem
+      handleSelect?.(id)
+    },
+    [isSelectedControlled, onGroupHeaderSelectItem, onSelectItem, uiStore]
+  )
+
   const actions = useMemo(
     () => ({
-      setQuery: (query: string) => dispatch({ type: 'setQuery', query }),
+      setQuery: (query: string) => {
+        if (remoteSearch) remoteSearch.onQueryChange(query)
+        else dispatch({ type: 'setQuery', query })
+      },
       setFilters: (filters: string[]) => dispatch({ type: 'setFilters', filters }),
       toggleFilter: (filterId: string) => dispatch({ type: 'toggleFilter', filterId }),
       setSort: (sortId: string | null) => dispatch({ type: 'setSort', sort: sortId }),
@@ -814,15 +892,14 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
         dispatch({ type: 'cancelRename' })
       },
       openContextMenu: (id: string) => onOpenContextMenu?.(id),
-      selectGroupHeaderItem: (id: string) => {
-        if (!isSelectedControlled) {
-          uiStore.setSelectedId(id)
-          dispatch({ type: 'selectItem', id })
-        }
-        const handleSelect = onGroupHeaderSelectItem ?? onSelectItem
-        handleSelect?.(id)
+      selectGroupHeaderItem,
+      showMoreInGroup: (groupId: string) => {
+        if (remoteGroups?.loadNext(groupId)) return
+        dispatch({ type: 'showMoreInGroup', groupId })
       },
-      showMoreInGroup: (groupId: string) => dispatch({ type: 'showMoreInGroup', groupId }),
+      retryGroup: (groupId: string) => {
+        remoteGroups?.retry(groupId)
+      },
       collapseGroupItems: (groupId: string) =>
         dispatch({ type: 'collapseGroupItems', groupId, defaultCount: defaultGroupVisibleCount }),
       expandGroups: (groupIds: readonly string[]) => {
@@ -861,23 +938,25 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       isControlled,
       isSelectedControlled,
       notifyControlledCollapsedStateChange,
-      onGroupHeaderSelectItem,
       onOpenContextMenu,
       onRenameItem,
       onReorder,
       onSelectItem,
+      remoteGroups,
+      remoteSearch,
+      selectGroupHeaderItem,
       uiStore
     ]
   )
 
   const controlsState = useMemo<ResourceListControlsState>(
     () => ({
-      filters: state.filters,
-      query: state.query,
-      sort: state.sort,
+      filters: [...effectiveFilters],
+      query: effectiveQuery,
+      sort: effectiveSort,
       status
     }),
-    [state.filters, state.query, state.sort, status]
+    [effectiveFilters, effectiveQuery, effectiveSort, status]
   )
 
   const itemAccessors = useMemo<ResourceListItemAccessors<T>>(
@@ -904,6 +983,8 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       getGroupHeaderClassName,
       getGroupHeaderTooltip,
       getGroupHeaderClickBehavior,
+      getGroupHeaderSelected,
+      onGroupHeaderActivate,
       getGroupHeaderKind,
       onEmptyGroupHeaderClick,
       sortOptions,
@@ -943,6 +1024,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       getGroupHeaderContextMenu,
       getGroupHeaderIcon,
       getGroupHeaderLeadingAction,
+      getGroupHeaderSelected,
       getGroupHeaderTooltip,
       isGroupHeaderIconVisible,
       getItemId,
@@ -950,6 +1032,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       groupCollapseLabel,
       groupLoadStep,
       groupShowMoreLabel,
+      onGroupHeaderActivate,
       onEmptyGroupHeaderClick,
       revealRequest,
       sortOptions,
@@ -972,6 +1055,9 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
   const legacyState = useMemo<ResourceListState>(
     () => ({
       ...state,
+      filters: [...effectiveFilters],
+      query: effectiveQuery,
+      sort: effectiveSort,
       collapsedGroups: [
         ...viewSections.filter((section) => section.collapsed).map((section) => section.section.id),
         ...viewGroups.filter((group) => group.collapsed).map((group) => group.group.id)
@@ -979,7 +1065,7 @@ export function ResourceListProvider<T extends ResourceListItemBase>({
       selectedId: effectiveSelectedId,
       status
     }),
-    [effectiveSelectedId, state, status, viewGroups, viewSections]
+    [effectiveFilters, effectiveQuery, effectiveSelectedId, effectiveSort, state, status, viewGroups, viewSections]
   )
 
   const context = useMemo<ResourceListContextValue<T>>(

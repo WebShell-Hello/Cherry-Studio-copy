@@ -7,39 +7,40 @@ import { MockCacheUtils } from '@test-mocks/renderer/CacheService'
 import { mockUseQuery } from '@test-mocks/renderer/useDataApi'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
+import { useState } from 'react'
 import type * as ReactI18nextModule from 'react-i18next'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const initialTopic: Topic = {
+const initialTopic: Topic & { lastActivityAt: string } = {
   id: 'topic-initial',
   assistantId: 'assistant-1',
   name: 'Initial topic',
-  lastActivityAt: '2026-01-01T00:00:00.000Z',
   createdAt: '2026-01-01T00:00:00.000Z',
+  lastActivityAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z',
   messages: [],
   pinned: false,
   isNameManuallyEdited: false
 }
 
-const historyTopic: Topic = {
+const historyTopic: Topic & { lastActivityAt: string } = {
   id: 'topic-history',
   assistantId: 'assistant-1',
   name: 'History topic',
-  lastActivityAt: '2026-01-02T00:00:00.000Z',
   createdAt: '2026-01-02T00:00:00.000Z',
+  lastActivityAt: '2026-01-02T00:00:00.000Z',
   updatedAt: '2026-01-02T00:00:00.000Z',
   messages: [],
   pinned: false,
   isNameManuallyEdited: false
 }
 
-const createdTopic: Topic = {
+const createdTopic: Topic & { lastActivityAt: string } = {
   id: 'topic-created',
   assistantId: 'assistant-2',
   name: '',
-  lastActivityAt: '2026-01-03T00:00:00.000Z',
   createdAt: '2026-01-03T00:00:00.000Z',
+  lastActivityAt: '2026-01-03T00:00:00.000Z',
   updatedAt: '2026-01-03T00:00:00.000Z',
   messages: [],
   pinned: false,
@@ -57,25 +58,23 @@ const homeMocks = vi.hoisted(() => ({
   cacheSetPersist: vi.fn(),
   addAssistant: vi.fn(),
   createTopic: vi.fn(),
-  classicLayoutTopics: [] as Array<{
+  resourceLayoutTopics: [] as Array<{
     id: string
     assistantId?: string
     name: string
-    activeNodeId?: string
     isNameManuallyEdited?: boolean
-    lastActivityAt?: string
+    activeNodeId?: string
     createdAt?: string
+    lastActivityAt: string
     updatedAt: string
   }>,
-  isTopicsFirstPageLoading: false,
-  isTopicsLoadingAll: false,
-  isTopicsFullyLoaded: true,
-  isLatestTopicLoading: false,
-  // `undefined` → derive the latest from `classicLayoutTopics`; `null` → empty; a topic → that exact topic
-  // (used to prove first-entry restore reads the dedicated latest query, not the paged list).
-  latestTopicOverride: undefined as Topic | null | undefined,
-  latestTopicOptions: [] as Array<{ enabled?: boolean }>,
-  assistants: [{ id: 'assistant-default' }] as Array<{ id: string; modelId?: string | null; name?: string }>,
+  // Controls the imperative scoped `/topics/latest` lookup used by owner fallback.
+  loadLatestTopicOverride: undefined as Topic | null | undefined,
+  assistants: [{ id: 'assistant-default' }, { id: 'assistant-1' }] as Array<{
+    id: string
+    modelId?: string | null
+    name?: string
+  }>,
   assistantsError: undefined as Error | undefined,
   assistantsLoaded: true,
   assistantsLoading: false,
@@ -168,6 +167,43 @@ vi.mock('@renderer/components/chat/shell/ChatAppShell', () => ({
   )
 }))
 
+vi.mock('@renderer/components/chat/shell/ConversationShell', () => ({
+  default: ({
+    topBar,
+    pane,
+    paneOpen,
+    center,
+    onPaneAutoCollapseChange
+  }: {
+    topBar?: ReactNode
+    pane?: ReactNode
+    paneOpen?: boolean
+    center?: ReactNode
+    onPaneAutoCollapseChange?: (collapsed: boolean) => void
+  }) => (
+    <section>
+      <output data-testid="pane-open">{String(paneOpen)}</output>
+      {onPaneAutoCollapseChange && (
+        <>
+          <button type="button" onClick={() => onPaneAutoCollapseChange(true)}>
+            Auto collapse pane
+          </button>
+          <button type="button" onClick={() => onPaneAutoCollapseChange(false)}>
+            Auto restore pane
+          </button>
+        </>
+      )}
+      <div>{topBar}</div>
+      <div>{pane}</div>
+      <div>{center}</div>
+    </section>
+  )
+}))
+
+vi.mock('@renderer/components/chat/shell/ConversationCenterState', () => ({
+  default: ({ state }: { state: 'loading' | 'empty' }) => <div data-testid="conversation-center-state">{state}</div>
+}))
+
 vi.mock('@renderer/components/chat/primitives', async (importActual) => ({
   ...(await importActual<typeof ChatPrimitives>()),
   EmptyState: ({ title }: { title?: string }) => <div data-testid="empty-state">{title}</div>,
@@ -226,24 +262,24 @@ vi.mock('@renderer/hooks/resourceViewSources', async () => {
   const React = await import('react')
 
   return {
-    // Match the real useTopics shape: isLoading (first page) / isLoadingAll / isFullyLoaded present.
-    useAssistantTopicsSource: () => {
-      const source = React.useMemo(
-        () => ({
-          topics: homeMocks.classicLayoutTopics,
-          // The mocked mapApiTopicToRendererTopic below is the identity, so the
-          // shared renderer view is the same list.
-          rendererTopics: homeMocks.classicLayoutTopics,
-          orderSignature: '',
-          isLoading: homeMocks.isTopicsFirstPageLoading,
-          isLoadingAll: homeMocks.isTopicsLoadingAll,
-          isFullyLoaded: homeMocks.isTopicsFullyLoaded,
-          error: undefined,
+    useAssistantTopicsSource: (options: { enabled?: boolean } = {}) => {
+      const source = React.useMemo(() => {
+        const topics = options.enabled === false ? [] : homeMocks.resourceLayoutTopics
+        const byAssistant = Array.from(new Set(topics.map((topic) => topic.assistantId ?? null))).map(
+          (assistantId) => ({
+            assistantId,
+            count: topics.filter((topic) => (topic.assistantId ?? null) === assistantId).length,
+            pinnedCount: 0
+          })
+        )
+        return {
+          isStatsLoading: false,
+          statsError: undefined,
+          stats: { total: topics.length, pinnedCount: 0, byAssistant },
           loadLatestTopic: homeMocks.loadLatestTopic,
           reuseOrCreateTopic: homeMocks.reuseOrCreateTopic
-        }),
-        []
-      )
+        }
+      }, [options.enabled])
       homeMocks.createdAssistantTopicsSource = source
       return source
     }
@@ -252,20 +288,9 @@ vi.mock('@renderer/hooks/resourceViewSources', async () => {
 
 vi.mock('@renderer/hooks/useTopic', async () => {
   const React = await import('react')
-  const { findLatestUpdated } = await import('@renderer/utils/resourceEntity')
 
   return {
     mapApiTopicToRendererTopic: (topic: Topic) => topic,
-    useLatestTopic: (options: { enabled?: boolean } = {}) => {
-      homeMocks.latestTopicOptions.push(options)
-      const derived = findLatestUpdated(homeMocks.classicLayoutTopics) as Topic | undefined
-      const latest =
-        homeMocks.latestTopicOverride === undefined ? derived : (homeMocks.latestTopicOverride ?? undefined)
-      return {
-        latestTopic: options.enabled === false ? undefined : latest,
-        isLoading: homeMocks.isLatestTopicLoading
-      }
-    },
     useTopicMutations: () => ({
       createTopic: homeMocks.createTopic,
       refreshTopics: homeMocks.refreshTopics
@@ -339,6 +364,7 @@ vi.mock('react-i18next', async (importOriginal) => ({
 vi.mock('../Chat', () => ({
   default: ({
     activeTopic,
+    centerFallback,
     centerSurface,
     pane,
     paneOpen,
@@ -355,6 +381,7 @@ vi.mock('../Chat', () => ({
     paneManualToggle
   }: {
     activeTopic?: Topic
+    centerFallback?: ReactNode
     centerSurface?: { content?: ReactNode } | null
     pane?: ReactNode
     paneOpen?: boolean
@@ -364,7 +391,7 @@ vi.mock('../Chat', () => ({
     locateMessageId?: string
     resourcePaneCount?: { label: string; count: number }
     onCreateEmptyTopic?: (payload?: { assistantId?: string | null }) => void | Promise<void>
-    onNewTopic?: (payload?: { assistantId?: string | null; excludeReuseTopicId?: string }) => void | Promise<void>
+    onNewTopic?: (payload?: { assistantId?: string | null }) => void | Promise<void>
     onLocateMessageHandled?: () => void
     onPaneCollapse?: () => void
     onPaneAutoCollapseChange?: (collapsed: boolean) => void
@@ -380,6 +407,7 @@ vi.mock('../Chat', () => ({
           {paneManualToggle ? `${paneManualToggle.seq}:${paneManualToggle.open}` : 'none'}
         </output>
         {centerSurface?.content}
+        {!centerSurface && !activeTopic && centerFallback}
         {showConversation && activeTopic && (
           <>
             <output data-testid="active-topic">{activeTopic.id}</output>
@@ -409,13 +437,6 @@ vi.mock('../Chat', () => ({
             {onNewTopic && (
               <button type="button" onClick={() => onNewTopic({ assistantId: 'missing-assistant' })}>
                 New topic with missing assistant
-              </button>
-            )}
-            {onNewTopic && (
-              <button
-                type="button"
-                onClick={() => onNewTopic({ assistantId: 'assistant-2', excludeReuseTopicId: 'topic-empty-modern' })}>
-                Replace deleted topic for assistant 2
               </button>
             )}
             {onCreateEmptyTopic && (
@@ -464,8 +485,8 @@ vi.mock('../components/ChatNavbar', () => ({
   )
 }))
 
-vi.mock('../Tabs/HomeTabs', () => ({
-  default: ({
+vi.mock('../Tabs/HomeTabs', () => {
+  const HomeTabsMock = ({
     historyRecordsActive,
     assistantTopicsSource,
     onManageAssistants,
@@ -475,12 +496,18 @@ vi.mock('../Tabs/HomeTabs', () => ({
     setActiveTopic
   }: any) => {
     homeMocks.homeTabsTopicsSource = assistantTopicsSource
+    const [sidebarQuery, setSidebarQuery] = useState('')
 
     return (
       <div
         data-history-active={String(Boolean(historyRecordsActive))}
         data-reveal-request={JSON.stringify(revealRequest ?? null)}
         data-testid="home-tabs">
+        <input
+          aria-label="Topic sidebar query"
+          value={sidebarQuery}
+          onChange={(event) => setSidebarQuery(event.target.value)}
+        />
         <button
           type="button"
           onClick={() => {
@@ -518,17 +545,23 @@ vi.mock('../Tabs/HomeTabs', () => ({
       </div>
     )
   }
-}))
+
+  return { default: HomeTabsMock }
+})
 
 vi.mock('../Tabs/components/Topics', () => ({
   Topics: ({
     assistantIdFilter,
     assistantTopicsSource,
-    presentation
+    onClearActiveTopic,
+    presentation,
+    revealRequest
   }: {
     assistantIdFilter?: string | null
     assistantTopicsSource?: unknown
+    onClearActiveTopic?: () => void
     presentation?: string
+    revealRequest?: unknown
   }) => {
     homeMocks.topicPanelTopicsSource = assistantTopicsSource
 
@@ -536,8 +569,12 @@ vi.mock('../Tabs/components/Topics', () => ({
       <div
         data-assistant-id={assistantIdFilter ?? ''}
         data-presentation={presentation ?? ''}
-        data-testid="topic-resource-panel"
-      />
+        data-reveal-request={JSON.stringify(revealRequest ?? null)}
+        data-testid="topic-resource-panel">
+        <button type="button" onClick={() => onClearActiveTopic?.()}>
+          Clear scoped topic selection
+        </button>
+      </div>
     )
   }
 }))
@@ -594,6 +631,7 @@ vi.mock('@renderer/components/chat/resourceList/AssistantResourceList', () => ({
     onOpenHistoryRecords,
     assistantTopicsSource,
     onCreateTopic,
+    onCreateTopicAfterClear,
     onSelectTopic,
     onSelectedAssistantClick
   }: {
@@ -603,9 +641,10 @@ vi.mock('@renderer/components/chat/resourceList/AssistantResourceList', () => ({
     onAddAssistant?: () => void | Promise<void>
     onActiveAssistantDeleted?: (assistantId: string) => void | Promise<void>
     onCreateTopic?: (assistantId: string | null) => Promise<Topic | null>
+    onCreateTopicAfterClear?: (assistantId: string) => void | Promise<void>
+    onSelectTopic?: (topic: Topic) => void | boolean
     onManageAssistants?: () => void | Promise<void>
     onOpenHistoryRecords?: () => void | Promise<void>
-    onSelectTopic?: (topic: Topic) => void | boolean
     onSelectedAssistantClick?: () => void | Promise<void>
   }) => {
     homeMocks.assistantResourceListTopicsSource = assistantTopicsSource
@@ -633,6 +672,28 @@ vi.mock('@renderer/components/chat/resourceList/AssistantResourceList', () => ({
             })
           }>
           Create default assistant topic
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onSelectTopic?.({
+              id: 'topic-assistant-2',
+              assistantId: 'assistant-2',
+              name: 'Assistant 2 topic',
+              createdAt: '2026-01-05T00:00:00.000Z',
+              updatedAt: '2026-01-05T00:00:00.000Z',
+              messages: [],
+              pinned: false,
+              isNameManuallyEdited: false
+            })
+          }>
+          Select assistant 2 latest topic
+        </button>
+        <button type="button" onClick={() => void onCreateTopic?.('assistant-2')}>
+          Select empty assistant 2
+        </button>
+        <button type="button" onClick={() => void onCreateTopicAfterClear?.(activeAssistantId ?? '')}>
+          Clear selected assistant topics
         </button>
         <button type="button" onClick={() => void onSelectedAssistantClick?.()}>
           Toggle selected assistant pane
@@ -709,14 +770,9 @@ describe('HomePage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     homeMocks.entryTopic = initialTopic
-    homeMocks.assistants = [{ id: 'assistant-default' }]
-    homeMocks.classicLayoutTopics = []
-    homeMocks.isTopicsFirstPageLoading = false
-    homeMocks.isTopicsLoadingAll = false
-    homeMocks.isTopicsFullyLoaded = true
-    homeMocks.isLatestTopicLoading = false
-    homeMocks.latestTopicOverride = undefined
-    homeMocks.latestTopicOptions = []
+    homeMocks.assistants = [{ id: 'assistant-default' }, { id: 'assistant-1' }]
+    homeMocks.resourceLayoutTopics = []
+    homeMocks.loadLatestTopicOverride = undefined
     homeMocks.assistantsError = undefined
     homeMocks.assistantsLoaded = true
     homeMocks.assistantsLoading = false
@@ -741,11 +797,24 @@ describe('HomePage', () => {
     homeMocks.isActiveTab = false
     homeMocks.createTopic.mockResolvedValue(createdTopic)
     homeMocks.refreshTopics.mockResolvedValue(undefined)
-    homeMocks.loadLatestTopic.mockReset().mockResolvedValue(null)
+    homeMocks.loadLatestTopic.mockReset().mockImplementation(async (assistantId?: string | null) => {
+      if (assistantId !== undefined) {
+        if (
+          homeMocks.loadLatestTopicOverride !== undefined &&
+          (homeMocks.loadLatestTopicOverride?.assistantId ?? null) === assistantId
+        ) {
+          return homeMocks.loadLatestTopicOverride
+        }
+        return homeMocks.resourceLayoutTopics.find((topic) => (topic.assistantId ?? null) === assistantId) ?? null
+      }
+      return homeMocks.loadLatestTopicOverride === undefined
+        ? (homeMocks.resourceLayoutTopics[0] ?? null)
+        : homeMocks.loadLatestTopicOverride
+    })
     homeMocks.reuseOrCreateTopic
       .mockReset()
       .mockImplementation(async (assistantId: string | null, excludeTopicId?: string) => {
-        const candidates = [homeMocks.activeTopicOverride, homeMocks.entryTopic, ...homeMocks.classicLayoutTopics]
+        const candidates = [homeMocks.activeTopicOverride, homeMocks.entryTopic, ...homeMocks.resourceLayoutTopics]
           .filter((topic): topic is NonNullable<typeof topic> => !!topic)
           .filter(
             (topic) =>
@@ -812,6 +881,16 @@ describe('HomePage', () => {
     expect(screen.queryByTestId('home-tabs')).not.toBeInTheDocument()
   })
 
+  it('maps a topic whose assistant is no longer live to the unlinked right-pane scope', () => {
+    homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
+    homeMocks.entryTopic = { ...initialTopic, id: 'topic-unlinked', assistantId: 'assistant-deleted' }
+
+    render(<HomePage />)
+
+    expect(screen.getByTestId('assistant-resource-list')).toHaveAttribute('data-active-assistant-id', '')
+    expect(screen.getByTestId('topic-resource-panel')).toHaveAttribute('data-assistant-id', '')
+  })
+
   it('renders the classic assistant layout for the new-user display default', () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', DefaultPreferences.default['topic.tab.display_mode'])
 
@@ -821,6 +900,54 @@ describe('HomePage', () => {
     expect(screen.getByTestId('assistant-resource-list')).toBeInTheDocument()
     expect(screen.getByTestId('topic-resource-panel')).toHaveAttribute('data-presentation', 'right-panel')
     expect(screen.queryByTestId('home-tabs')).not.toBeInTheDocument()
+  })
+
+  it('reveals the latest topic selected from the classic assistant rail', async () => {
+    homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
+    homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-2' }]
+
+    render(<HomePage />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select assistant 2 latest topic' }))
+
+    await waitFor(() => expect(screen.getByTestId('active-topic')).toHaveTextContent('topic-assistant-2'))
+    expect(screen.getByTestId('topic-resource-panel')).toHaveAttribute('data-assistant-id', 'assistant-2')
+    expect(JSON.parse(screen.getByTestId('topic-resource-panel').dataset.revealRequest ?? 'null')).toEqual(
+      expect.objectContaining({
+        clearFilters: true,
+        clearQuery: true,
+        itemId: 'topic-assistant-2'
+      })
+    )
+  })
+
+  it('creates a topic when selecting an assistant without a conversation', async () => {
+    homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
+    homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-2' }]
+    homeMocks.createTopic.mockResolvedValue({ ...createdTopic, assistantId: 'assistant-2' })
+
+    render(<HomePage />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select empty assistant 2' }))
+
+    await waitFor(() => expect(homeMocks.createTopic).toHaveBeenCalledWith({ assistantId: 'assistant-2' }))
+    expect(screen.getByTestId('active-topic')).toHaveTextContent('topic-created')
+    expect(screen.getByTestId('active-topic-assistant')).toHaveTextContent('assistant-2')
+    expect(screen.getByTestId('assistant-resource-list')).toHaveAttribute('data-active-assistant-id', 'assistant-2')
+    expect(screen.getByTestId('topic-resource-panel')).toHaveAttribute('data-assistant-id', 'assistant-2')
+  })
+
+  it('creates a fresh topic after clearing the current assistant conversations', async () => {
+    homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
+    homeMocks.createTopic.mockResolvedValue({ ...createdTopic, assistantId: 'assistant-1' })
+
+    render(<HomePage />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selected assistant topics' }))
+
+    await waitFor(() => expect(homeMocks.createTopic).toHaveBeenCalledWith({ assistantId: 'assistant-1' }))
+    expect(screen.getByTestId('active-topic')).toHaveTextContent('topic-created')
+    expect(screen.getByTestId('topic-resource-panel')).toHaveAttribute('data-assistant-id', 'assistant-1')
   })
 
   it('passes the same assistant topic source to the classic rail and right panel', () => {
@@ -947,7 +1074,7 @@ describe('HomePage', () => {
   it('expands only the active topic assistant when changing topic position to the left sidebar', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'time')
     homeMocks.preferenceValues.set('topic.tab.position', 'right')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       { ...historyTopic, id: 'topic-a', assistantId: 'assistant-1' },
       { ...historyTopic, id: 'topic-b', assistantId: 'assistant-2' },
       { ...historyTopic, id: 'topic-c', assistantId: 'assistant-3' },
@@ -964,6 +1091,19 @@ describe('HomePage', () => {
       'topic:assistant:assistant-3',
       'topic:assistant:unknown'
     ])
+  })
+
+  it('preserves saved topic expansion when changing topic position to the left sidebar', async () => {
+    homeMocks.preferenceValues.set('topic.tab.display_mode', 'time')
+    homeMocks.preferenceValues.set('topic.tab.position', 'right')
+    homeMocks.persistCacheValues.set('ui.topic.expansion.assistant', ['topic:assistant:assistant-3'])
+
+    render(<HomePage />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move topics left' }))
+
+    await waitFor(() => expect(homeMocks.preferenceValues.get('topic.tab.position')).toBe('left'))
+    expect(homeMocks.persistCacheValues.get('ui.topic.expansion.assistant')).toEqual(['topic:assistant:assistant-3'])
   })
 
   it('renders the assistant resource view in the chat center', () => {
@@ -993,11 +1133,15 @@ describe('HomePage', () => {
   it('renders history records in the chat center and toggles them from the sidebar', () => {
     render(<HomePage />)
 
+    fireEvent.change(screen.getByRole('textbox', { name: 'Topic sidebar query' }), {
+      target: { value: 'keep this query' }
+    })
     fireEvent.click(screen.getByRole('button', { name: 'Open history records' }))
 
     expect(screen.getByTestId('history-records-view')).toBeInTheDocument()
     expect(screen.getByTestId('home-chat-shell')).toBeInTheDocument()
     expect(screen.getByTestId('home-tabs')).toHaveAttribute('data-history-active', 'true')
+    expect(screen.getByRole('textbox', { name: 'Topic sidebar query' })).toHaveValue('keep this query')
     expect(screen.queryByTestId('active-topic')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Open history records' }))
@@ -1161,7 +1305,7 @@ describe('HomePage', () => {
 
   it('passes the current assistant topic count to the classic-layout top button', () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       { ...historyTopic, id: 'topic-a' },
       { ...historyTopic, id: 'topic-b' },
       { ...historyTopic, id: 'topic-other', assistantId: 'assistant-2' }
@@ -1179,7 +1323,7 @@ describe('HomePage', () => {
     // entry that resolves to nothing shows the empty state instead of silently creating a topic.
     homeMocks.entryTopic = undefined
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'time')
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
 
     render(<HomePage />)
 
@@ -1190,7 +1334,7 @@ describe('HomePage', () => {
 
   it('selects the latest remaining topic after deleting the active assistant (classic layout, never draft)', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         ...historyTopic,
         id: 'topic-a',
@@ -1210,10 +1354,16 @@ describe('HomePage', () => {
         lastActivityAt: '2026-01-03T00:00:00.000Z'
       }
     ]
+    // After assistant-a is deleted its topics are gone from the DB, so `/topics/latest` returns the latest
+    // remaining topic (assistant-b's newest).
+    homeMocks.loadLatestTopicOverride = {
+      ...historyTopic,
+      id: 'topic-b-new',
+      assistantId: 'assistant-b',
+      updatedAt: '2026-01-03T00:00:00.000Z'
+    }
     // The entry interceptor resolved the latest topic (assistant-a) before the page mounted.
     homeMocks.entryTopic = { ...historyTopic, id: 'topic-a', assistantId: 'assistant-a' }
-    homeMocks.loadLatestTopic.mockResolvedValue(homeMocks.classicLayoutTopics[2])
-
     render(<HomePage />)
     await waitFor(() => expect(screen.getByTestId('active-topic')).toHaveTextContent('topic-a'))
 
@@ -1258,13 +1408,14 @@ describe('HomePage', () => {
     // Regression: the default group resolves to no target assistant, so its empty placeholder was never
     // matched and repeated "new topic" for it stacked duplicate blanks.
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       // Latest overall (has a conversation) → resolved by the entry interceptor, never reusable.
       {
         ...historyTopic,
         id: 'topic-real',
         assistantId: 'assistant-1',
         activeNodeId: 'node-1',
+        lastActivityAt: '2026-01-08T00:00:00.000Z',
         updatedAt: '2026-01-08T00:00:00.000Z'
       },
       // Empty placeholder with no assistant (the default/unassigned group).
@@ -1274,6 +1425,7 @@ describe('HomePage', () => {
         assistantId: undefined,
         name: '',
         activeNodeId: undefined,
+        lastActivityAt: '2026-01-06T00:00:00.000Z',
         updatedAt: '2026-01-06T00:00:00.000Z'
       }
     ]
@@ -1292,10 +1444,11 @@ describe('HomePage', () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-2' }]
     homeMocks.persistCacheValues.set('ui.chat.last_used_assistant_id', 'assistant-1')
-    homeMocks.createTopic.mockResolvedValue({ ...createdTopic, assistantId: 'assistant-2' })
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       { ...historyTopic, id: 'topic-a', assistantId: 'assistant-1', updatedAt: '2026-01-05T00:00:00.000Z' }
     ]
+    homeMocks.loadLatestTopicOverride = null
+    homeMocks.createTopic.mockResolvedValue({ ...createdTopic, assistantId: 'assistant-2' })
 
     render(<HomePage />)
 
@@ -1310,9 +1463,10 @@ describe('HomePage', () => {
     // The deleted assistant's last topic is the active one; if the replacement create rejects, the view
     // must not be left stranded on a topic belonging to the just-deleted assistant.
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       { ...historyTopic, id: 'topic-a', assistantId: 'assistant-a', updatedAt: '2026-01-05T00:00:00.000Z' }
     ]
+    homeMocks.loadLatestTopicOverride = null
     homeMocks.entryTopic = { ...historyTopic, id: 'topic-a', assistantId: 'assistant-a' }
     homeMocks.createTopic.mockRejectedValue(new Error('create failed'))
 
@@ -1394,12 +1548,13 @@ describe('HomePage', () => {
 
   it('reuses the assistant latest empty topic instead of creating another one in the classic-layout picker', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-latest',
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-03T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       },
       // Has an active node (a started conversation) → not an empty placeholder, never reused.
@@ -1409,6 +1564,7 @@ describe('HomePage', () => {
         name: 'Real chat',
         activeNodeId: 'node-real',
         createdAt: '2026-01-01T00:00:00.000Z',
+        lastActivityAt: '2026-01-01T01:00:00.000Z',
         updatedAt: '2026-01-01T01:00:00.000Z'
       }
     ]
@@ -1424,12 +1580,13 @@ describe('HomePage', () => {
 
   it('reuses the latest empty topic when an older candidate has an invalid timestamp', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-invalid',
         assistantId: 'assistant-2',
         name: '',
         createdAt: 'not-a-date',
+        lastActivityAt: 'not-a-date',
         updatedAt: 'not-a-date'
       },
       {
@@ -1437,6 +1594,7 @@ describe('HomePage', () => {
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-03T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1453,12 +1611,13 @@ describe('HomePage', () => {
   it('reuses the current assistant empty topic from the classic-layout composer button', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-default' }]
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-latest',
         assistantId: 'assistant-1',
         name: '',
         createdAt: '2026-01-03T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1475,13 +1634,14 @@ describe('HomePage', () => {
   it('creates and activates a fresh empty topic from the classic-layout composer button when no empty topic exists', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-default' }]
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-real-latest',
         assistantId: 'assistant-1',
         name: 'Real chat',
         activeNodeId: 'node-real',
         createdAt: '2026-01-01T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1506,13 +1666,14 @@ describe('HomePage', () => {
     // chatted-in conversation that must NOT be reopened as a reusable empty placeholder (#16434).
     // Timestamps are equal here on purpose: emptiness is decided by `activeNodeId`, not by them, so a
     // migrated row whose createdAt === updatedAt is still excluded when it carries messages.
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-chatted-blank',
         assistantId: 'assistant-2',
         name: '',
         activeNodeId: 'node-chatted',
         createdAt: '2026-01-03T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1530,12 +1691,13 @@ describe('HomePage', () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     // A non-message write (e.g. a group/trace update) can move updatedAt past createdAt while the topic
     // stays empty. Emptiness is decided by `activeNodeId`, not the timestamp, so this is still reused.
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-bumped',
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-01T00:00:00.000Z',
+        lastActivityAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1549,10 +1711,10 @@ describe('HomePage', () => {
     expect(homeMocks.createTopic).not.toHaveBeenCalled()
   })
 
-  it('ignores a rapid double-click on the classic-layout composer new-topic action', () => {
+  it('ignores a rapid double-click on the classic-layout composer new-topic action', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-default' }]
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
     // Never resolves: the first create stays in flight so the re-entry guard must drop the second click.
     homeMocks.createTopic.mockReturnValue(new Promise(() => {}))
 
@@ -1562,17 +1724,20 @@ describe('HomePage', () => {
     fireEvent.click(button)
     fireEvent.click(button)
 
-    expect(homeMocks.createTopic).toHaveBeenCalledTimes(1)
+    // The synchronous re-entry guard drops the second click, but `createTopic` now sits behind an awaited
+    // reusable-placeholder lookup, so wait for the single in-flight create to land.
+    await waitFor(() => expect(homeMocks.createTopic).toHaveBeenCalledTimes(1))
   })
 
   it('selects a reused topic in the current tab even when another tab may already show it', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-latest',
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-03T00:00:00.000Z',
+        lastActivityAt: '2026-01-03T00:00:00.000Z',
         updatedAt: '2026-01-03T00:00:00.000Z'
       }
     ]
@@ -1588,7 +1753,7 @@ describe('HomePage', () => {
 
   it('toasts and leaves the active topic untouched when classic-layout picker topic creation fails', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
     homeMocks.createTopic.mockRejectedValue(new Error('create failed'))
 
     render(<HomePage />)
@@ -1604,7 +1769,7 @@ describe('HomePage', () => {
   it('toasts when the classic-layout composer empty-topic creation fails', async () => {
     homeMocks.preferenceValues.set('topic.tab.display_mode', 'assistant')
     homeMocks.assistants = [{ id: 'assistant-1' }, { id: 'assistant-default' }]
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
     homeMocks.createTopic.mockRejectedValue(new Error('create failed'))
 
     render(<HomePage />)
@@ -1687,7 +1852,7 @@ describe('HomePage', () => {
     expect(screen.getByTestId('pane-open')).toHaveTextContent('true')
   })
 
-  it('creates an empty topic when history clears the selected topic', async () => {
+  it('creates a default empty topic when history clears the active topic', async () => {
     homeMocks.createTopic.mockResolvedValue({ ...createdTopic, assistantId: 'assistant-default' })
 
     render(<HomePage />)
@@ -1923,12 +2088,13 @@ describe('HomePage', () => {
 
   it('reuses a modern-layout empty topic from the shared topic source', async () => {
     homeMocks.assistants = [{ id: 'assistant-default' }, { id: 'assistant-2' }]
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-modern',
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-04T00:00:00.000Z',
+        lastActivityAt: '2026-01-04T00:00:00.000Z',
         updatedAt: '2026-01-04T00:00:00.000Z'
       }
     ]
@@ -1946,12 +2112,13 @@ describe('HomePage', () => {
     // the deleted empty topic. Without the exclusion the fallback would reactivate the deleted id
     // instead of creating a replacement, stranding the view on a non-existent topic.
     homeMocks.assistants = [{ id: 'assistant-default' }, { id: 'assistant-2' }]
-    homeMocks.classicLayoutTopics = [
+    homeMocks.resourceLayoutTopics = [
       {
         id: 'topic-empty-modern',
         assistantId: 'assistant-2',
         name: '',
         createdAt: '2026-01-04T00:00:00.000Z',
+        lastActivityAt: '2026-01-04T00:00:00.000Z',
         updatedAt: '2026-01-04T00:00:00.000Z'
       }
     ]
@@ -1970,7 +2137,7 @@ describe('HomePage', () => {
     // Delete flow passes `excludeReuseTopicId`; when the replacement create rejects, the active topic
     // still points at the just-deleted topic, so it must be cleared instead of stranding the view.
     homeMocks.assistants = [{ id: 'assistant-default' }, { id: 'assistant-2' }]
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
     homeMocks.createTopic.mockRejectedValue(new Error('create failed'))
 
     render(<HomePage />)
@@ -1996,7 +2163,7 @@ describe('HomePage', () => {
       createdAt: '2026-01-04T00:00:00.000Z',
       updatedAt: '2026-01-04T00:00:00.000Z'
     }
-    homeMocks.classicLayoutTopics = []
+    homeMocks.resourceLayoutTopics = []
 
     render(<HomePage />)
 

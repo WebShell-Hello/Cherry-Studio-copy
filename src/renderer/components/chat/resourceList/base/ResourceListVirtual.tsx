@@ -7,8 +7,9 @@ import {
   type GroupedVirtualListGroup,
   type GroupedVirtualListRow
 } from '@renderer/components/VirtualList'
+import { useScrollEndReached } from '@renderer/hooks/useScrollEndReached'
 import { cn } from '@renderer/utils/style'
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, RefObject } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, RefObject, UIEvent as ReactUIEvent } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
@@ -34,6 +35,7 @@ import { RESOURCE_LIST_DEFAULT_ROW_LAYOUT } from './resourceListLayout'
 
 const SCROLLBAR_AUTO_HIDE_DELAY = 1200
 const SCROLLBAR_FADE_STEP = 140
+const END_REACHED_THRESHOLD = RESOURCE_LIST_DEFAULT_ROW_LAYOUT.size * 4
 const ITEM_ROW_CLASS = `flex w-full items-center py-[2px] ${RESOURCE_LIST_DEFAULT_ROW_LAYOUT.className}`
 
 function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
@@ -72,6 +74,7 @@ export type VirtualItemsProps<T extends ResourceListItemBase> = {
   ref?: Ref<HTMLDivElement>
   /** Accessible name for the listbox scroller (e.g. "Topics", "Sessions"). */
   ariaLabel?: string
+  onEndReached?: () => void
   renderItem: (item: T, context: ResourceListContextValue<T>) => ReactNode
 }
 
@@ -187,12 +190,16 @@ function VirtualItemRow({
   )
 }
 
-function buildVirtualGroups<T extends ResourceListItemBase>(view: ResourceListContextValue<T>['view']) {
+function buildVirtualGroups<T extends ResourceListItemBase>(
+  view: ResourceListContextValue<T>['view'],
+  usesScrollPagination = false
+) {
   const groups: ResourceListVirtualGroup<T>[] = []
   let itemIndex = 0
 
   const appendGroup = (group: ResourceListContextValue<T>['view']['groups'][number], boundaryId?: string) => {
     const items: ResourceListVirtualItem<T>[] = []
+    const usesScrollPaginationForGroup = usesScrollPagination && !group.group.label
 
     for (const item of group.items) {
       items.push({ group: group.group, groupCollapsed: group.collapsed, item, itemIndex })
@@ -204,8 +211,13 @@ function buildVirtualGroups<T extends ResourceListItemBase>(view: ResourceListCo
       header: group.group.label ? { type: 'group', group: group.group } : undefined,
       items,
       footer:
-        group.hasMore || group.canCollapseToDefault
-          ? { group: group.group, groupCollapsed: group.collapsed, groupId: group.group.id }
+        (!usesScrollPaginationForGroup && (group.hasMore || group.hasError || group.isLoading)) ||
+        group.canCollapseToDefault
+          ? {
+              group: group.group,
+              groupCollapsed: group.collapsed,
+              groupId: group.group.id
+            }
           : undefined
     })
   }
@@ -488,17 +500,23 @@ export function VirtualItems<T extends ResourceListItemBase>({
   className,
   ref,
   ariaLabel,
+  onEndReached,
   renderItem
 }: VirtualItemsProps<T>) {
   const meta = useResourceListMeta<T>()
   const { estimateItemSize, getItemId, revealRequest } = meta
   const view = useResourceListView<T>()
   const renderContext = useResourceListRenderContext<T>()
-  const groups = useMemo(() => buildVirtualGroups(view), [view])
+  const groups = useMemo(() => buildVirtualGroups(view, !!onEndReached), [onEndReached, view])
   const virtualRows = useMemo(() => buildGroupedVirtualRows(groups, true, true), [groups])
   const virtualListRef = useRef<DynamicVirtualListRef>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
   const { stage, handleScroll } = useAutoHideScrollbar()
+  const checkEndReached = useScrollEndReached(listboxRef, {
+    itemCount: view.visibleItems.length,
+    thresholdPx: END_REACHED_THRESHOLD,
+    onEndReached
+  })
   const { handleListboxKeyDown } = useResourceListListboxNavigation({
     getItemId,
     groups,
@@ -507,6 +525,13 @@ export function VirtualItems<T extends ResourceListItemBase>({
     virtualRows
   })
   const isScrolling = stage !== 'idle'
+  const handleListScroll = useCallback(
+    (event: ReactUIEvent<HTMLDivElement>) => {
+      handleScroll()
+      checkEndReached(event.currentTarget)
+    },
+    [checkEndReached, handleScroll]
+  )
   const estimateVirtualItemSize = useCallback(
     (virtualItem: ResourceListVirtualItem<T>) => estimateItemSize(virtualItem.itemIndex),
     [estimateItemSize]
@@ -520,14 +545,14 @@ export function VirtualItems<T extends ResourceListItemBase>({
     [meta, renderContext, renderItem]
   )
   const renderGroupFooter = useCallback(
-    (footer: ResourceListVirtualFooter) => (
-      <div>
-        <GroupShowMore
-          groupId={footer.groupId}
-          className={!getGroupHeaderIconVisible(meta, footer.group, footer.groupCollapsed) ? 'pl-2.5' : undefined}
-        />
-      </div>
-    ),
+    (footer: ResourceListVirtualFooter) => {
+      const groupHeaderIconVisible = getGroupHeaderIconVisible(meta, footer.group, footer.groupCollapsed)
+      return (
+        <div>
+          <GroupShowMore groupId={footer.groupId} className={!groupHeaderIconVisible ? 'pl-2.5' : undefined} />
+        </div>
+      )
+    },
     [meta]
   )
   const getVirtualRowKey = useCallback(
@@ -562,7 +587,7 @@ export function VirtualItems<T extends ResourceListItemBase>({
         }}
         scrollerStyle={{ scrollbarColor: SCROLLBAR_COLOR_BY_STAGE[stage] }}
         getItemKey={getVirtualRowKey}
-        onScroll={handleScroll}
+        onScroll={handleListScroll}
         overscan={6}
         estimateGroupHeaderSize={estimateResourceListChromeSize}
         estimateItemSize={estimateVirtualItemSize}
@@ -581,12 +606,14 @@ export type VirtualDraggableItemsProps<T extends ResourceListItemBase> = {
   ref?: Ref<HTMLDivElement>
   /** Accessible name for the listbox scroller (e.g. "Topics", "Sessions"). */
   ariaLabel?: string
+  onEndReached?: () => void
 }
 
 export function VirtualDraggableItems<T extends ResourceListItemBase>({
   className,
   ref,
   ariaLabel,
+  onEndReached,
   renderItem
 }: VirtualDraggableItemsProps<T>) {
   const actions = useResourceListActions()
@@ -603,11 +630,16 @@ export function VirtualDraggableItems<T extends ResourceListItemBase>({
   } = meta
   const view = useResourceListView<T>()
   const renderContext = useResourceListRenderContext<T>()
-  const groups = useMemo(() => buildVirtualGroups(view), [view])
+  const groups = useMemo(() => buildVirtualGroups(view, !!onEndReached), [onEndReached, view])
   const virtualRows = useMemo(() => buildGroupedVirtualRows(groups, true, true), [groups])
   const virtualListRef = useRef<DynamicVirtualListRef>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
   const { stage, handleScroll } = useAutoHideScrollbar()
+  const checkEndReached = useScrollEndReached(listboxRef, {
+    itemCount: view.visibleItems.length,
+    thresholdPx: END_REACHED_THRESHOLD,
+    onEndReached
+  })
   const { handleListboxKeyDown } = useResourceListListboxNavigation({
     getItemId,
     groups,
@@ -616,6 +648,13 @@ export function VirtualDraggableItems<T extends ResourceListItemBase>({
     virtualRows
   })
   const isScrolling = stage !== 'idle'
+  const handleListScroll = useCallback(
+    (event: ReactUIEvent<HTMLDivElement>) => {
+      handleScroll()
+      checkEndReached(event.currentTarget)
+    },
+    [checkEndReached, handleScroll]
+  )
   const getGroupId = useCallback((group: ResourceListVirtualGroupData) => group.id, [])
   const getGroupBoundaryId = useCallback(
     (group: ResourceListVirtualGroupData) => group.__resourceListBoundaryId ?? group.id,
@@ -754,14 +793,14 @@ export function VirtualDraggableItems<T extends ResourceListItemBase>({
     [meta, renderContext, renderItem]
   )
   const renderGroupFooter = useCallback(
-    (footer: ResourceListVirtualFooter) => (
-      <div>
-        <GroupShowMore
-          groupId={footer.groupId}
-          className={!getGroupHeaderIconVisible(meta, footer.group, footer.groupCollapsed) ? 'pl-2.5' : undefined}
-        />
-      </div>
-    ),
+    (footer: ResourceListVirtualFooter) => {
+      const groupHeaderIconVisible = getGroupHeaderIconVisible(meta, footer.group, footer.groupCollapsed)
+      return (
+        <div>
+          <GroupShowMore groupId={footer.groupId} className={!groupHeaderIconVisible ? 'pl-2.5' : undefined} />
+        </div>
+      )
+    },
     [meta]
   )
   const getVirtualRowKey = useCallback(
@@ -796,7 +835,7 @@ export function VirtualDraggableItems<T extends ResourceListItemBase>({
         }}
         scrollerStyle={{ scrollbarColor: SCROLLBAR_COLOR_BY_STAGE[stage] }}
         getItemKey={getVirtualRowKey}
-        onScroll={handleScroll}
+        onScroll={handleListScroll}
         overscan={6}
         getGroupId={getGroupId}
         getGroupBoundaryId={getGroupBoundaryId}
