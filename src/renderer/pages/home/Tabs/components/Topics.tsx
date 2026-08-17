@@ -47,6 +47,7 @@ import { useConversationNavigation } from '@renderer/hooks/useConversationNaviga
 import { useGroupReorder, useGroups } from '@renderer/hooks/useGroups'
 import { useImageCaptureTargets } from '@renderer/hooks/useImageCaptureTargets'
 import { useNotesSettings } from '@renderer/hooks/useNotesSettings'
+import { useOptimisticResourceName } from '@renderer/hooks/useOptimisticResourceName'
 import { usePins } from '@renderer/hooks/usePins'
 import { finishTopicRenaming, getTopicMessages, startTopicRenaming, useTopicMutations } from '@renderer/hooks/useTopic'
 import { useTopicStreamStatus } from '@renderer/hooks/useTopicStreamStatus'
@@ -390,6 +391,7 @@ export function Topics({
     topicItemsReconciliationRef.current = reconciliation
     return reconciliation.items
   }, [apiTopics, isTopicPinned])
+  const { items: topics, rename: renameTopicOptimistically } = useOptimisticResourceName(apiBackedTopics)
   const [optimisticMove, setOptimisticMove] = useState<{
     payload: ResourceListItemReorderPayload
     targetAssistantId: string | null
@@ -398,7 +400,6 @@ export function Topics({
     () => `${orderSignature}#${[...topicPinnedIds].sort().join(',')}`,
     [orderSignature, topicPinnedIds]
   )
-  const topics = apiBackedTopics
   const topicsRef = useRef(topics)
   const activeTopicRef = useRef(activeTopic)
   const activeTopicIdRef = useRef(activeTopic?.id ?? '')
@@ -537,10 +538,18 @@ export function Topics({
         return
       }
 
-      void updateTopic({ ...topic, name: trimmedName, isNameManuallyEdited: true })
-      toast.success(t('common.saved'))
+      void renameTopicOptimistically(topic, trimmedName, async () => {
+        await updateTopic({ ...topic, name: trimmedName, isNameManuallyEdited: true })
+        return true
+      }).then(
+        () => toast.success(t('common.saved')),
+        (err) => {
+          logger.error('Failed to rename topic', { err, topicId })
+          toast.error(formatErrorMessageWithPrefix(err, t('common.error')))
+        }
+      )
     },
-    [topics, t, updateTopic]
+    [renameTopicOptimistically, topics, t, updateTopic]
   )
 
   const isRenaming = useCallback((topicId: string) => renamingTopics.includes(topicId), [renamingTopics])
