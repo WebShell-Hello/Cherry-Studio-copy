@@ -372,7 +372,6 @@
         "task_count": "{{completed}} / {{total}} complete",
         "tasks": "Tasks",
         "time": "Time",
-        "toggle_workflow": "Toggle {{name}} details",
         "tools": "Tools",
         "tools_active": "Active",
         "tools_done": "Done",
