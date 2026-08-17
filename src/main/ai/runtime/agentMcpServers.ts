@@ -77,10 +77,12 @@ export function buildAgentMcpServers(
   }
   if (agent.configuration?.builtin_role !== BUILTIN_AGENT_ROLE.SUPPORT) {
     servers.skills = { name: 'skills', instance: new SkillsServer(agent.id).mcpServer }
-  }
-  servers['mcp-manager'] = {
-    name: 'mcp-manager',
-    instance: new McpManagerServer(agent.id).mcpServer
+    // install_mcp_server runs arbitrary local commands — keep it away from the
+    // restricted support role, same guard as skills.
+    servers['mcp-manager'] = {
+      name: 'mcp-manager',
+      instance: new McpManagerServer(agent.id).mcpServer
+    }
   }
 
   if (assistantMcpEnabled) {
