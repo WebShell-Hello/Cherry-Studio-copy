@@ -74,6 +74,16 @@ const dynamicMcpPart = (toolName: string, content: unknown, serverName = 'cherry
     output: { content, metadata: { type: 'mcp', serverName } }
   }) as never
 
+const dshMcpPart = (toolName: string, output: unknown): CherryMessagePart =>
+  ({
+    type: 'dynamic-tool',
+    toolName: `mcp__cherry-tools__${toolName}`,
+    toolCallId: 'c-dsh',
+    state: 'output-available',
+    input: { query: 'q' },
+    output: [{ type: 'text', text: typeof output === 'string' ? output : JSON.stringify(output) }]
+  }) as never
+
 const toolInvokePart = (name: string, output: unknown): CherryMessagePart =>
   ({
     type: 'tool-tool_invoke',
@@ -99,6 +109,19 @@ describe('resolveMessageCitations', () => {
   it('resolves agent dynamic-tool parts with MCP-wrapped output', () => {
     const mc = resolveMessageCitations([dynamicMcpPart('mcp__cherry-tools__kb_search', kbResults('qqq'))])
     expect(mc.byId.get('qqq-1')).toMatchObject({ type: 'knowledge', content: 'kb chunk' })
+  })
+
+  it('resolves DSH web search citations from serialized MCP text content', () => {
+    const mc = resolveMessageCitations([dshMcpPart('web_search', webResults('dsh'))])
+
+    expect(mc.byId.get('dsh-1')).toMatchObject({ number: 1, url: 'https://a.com/x', type: 'websearch' })
+    expect(mc.byId.get('dsh-2')).toMatchObject({ number: 2, url: 'https://b.com/y' })
+  })
+
+  it.each(['{not-json', { status: 'ok' }])('ignores non-citable DSH MCP text content: %j', (output) => {
+    const mc = resolveMessageCitations([dshMcpPart('web_search', output)])
+
+    expect(mc.all).toHaveLength(0)
   })
 
   it('ignores third-party MCP tools sharing the builtin name', () => {

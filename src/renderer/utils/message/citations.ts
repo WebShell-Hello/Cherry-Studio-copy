@@ -44,7 +44,12 @@ import { readCherryMeta } from '@shared/data/types/uiParts'
 import type { DynamicToolUIPart, ToolUIPart, UIDataTypes, UIMessagePart, UITools } from 'ai'
 import { getToolName, isToolUIPart } from 'ai'
 
-import { extractOutputMetadata, normalizeToolOutputResponse, type ToolMetadata } from './toolOutput'
+import {
+  extractOutputMetadata,
+  normalizeSerializedMcpTextContent,
+  normalizeToolOutputResponse,
+  type ToolMetadata
+} from './toolOutput'
 
 export interface MessageCitations {
   /** Wire id (stringified) → citation with its assigned display number. */
@@ -282,7 +287,7 @@ export function resolveMessageCitations(parts: readonly CherryMessagePart[]): Me
       continue
     }
 
-    const parsed = webSearchOutputSchema.safeParse(output)
+    const parsed = webSearchOutputSchema.safeParse(normalizeSerializedMcpTextContent(output))
     if (!parsed.success || parsed.data.length === 0) continue
     lookupCallCount += 1
     for (const item of parsed.data) {
